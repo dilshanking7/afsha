@@ -22,6 +22,36 @@ DEFAULT_SYSTEM_PROMPT = (
     "it. For live internet research, use web_search and fetch_webpage when available. "
     "Provide a clear, useful final response after tool execution."
 )
+MAX_TOOL_OUTPUT_CHARS = 3_000
+MAX_COMPACT_TOOL_OUTPUT_CHARS = 200
+MAX_TOOL_CONTEXT_CHARS = 5_000
+
+
+def _truncate_tool_output(content: str, limit: int) -> str:
+    if len(content) <= limit:
+        return content
+    marker = "... [truncated]"
+    if limit <= len(marker):
+        return content[:limit]
+    return content[: limit - len(marker)] + marker
+
+
+def _compact_tool_messages(messages: list[dict[str, Any]]) -> None:
+    tool_messages = [message for message in messages if message.get("role") == "tool"]
+    remaining = MAX_TOOL_CONTEXT_CHARS
+    for index, message in enumerate(reversed(tool_messages)):
+        if remaining <= 0:
+            message["content"] = ""
+            continue
+        limit = (
+            MAX_TOOL_OUTPUT_CHARS
+            if index == 0
+            else MAX_COMPACT_TOOL_OUTPUT_CHARS
+        )
+        content = str(message.get("content", ""))
+        compacted = _truncate_tool_output(content, min(limit, remaining))
+        message["content"] = compacted
+        remaining -= len(compacted)
 
 
 class AgentEngine:
@@ -59,14 +89,31 @@ class AgentEngine:
                 messages.append({"role": item["role"], "content": item["content"]})
         messages.append({"role": "user", "content": prompt})
         recovery_rounds = 0
+        tool_format_retries = 0
 
         for _ in range(self.max_turns):
+            _compact_tool_messages(messages)
             try:
                 response = await self.gateway.complete(
                     messages,
                     tools=self.skills.tool_schemas(),
                 )
             except GatewayError as error:
+                if error.tool_use_failed and tool_format_retries == 0:
+                    tool_format_retries += 1
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "The provider rejected the previous tool call format. "
+                                "Retry the original task using the provided tool schema. "
+                                "Return function arguments as a valid JSON object, without "
+                                "markdown fences or extra formatting. Provider error: "
+                                f"{error}"
+                            ),
+                        }
+                    )
+                    continue
                 raise RuntimeError(f"LLM provider request failed: {error}") from error
             completion = normalize_completion_response(response)
             message: dict[str, Any] = {
@@ -99,6 +146,7 @@ class AgentEngine:
                         {"error": f"{type(error).__name__}: {error}"},
                         ensure_ascii=False,
                     )
+                content = _truncate_tool_output(content, MAX_TOOL_OUTPUT_CHARS)
                 messages.append(
                     {
                         "role": "tool",

@@ -28,7 +28,7 @@ def test_current_provider_model_defaults(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.delenv("AFSHA_FAST_MODEL", raising=False)
     monkeypatch.delenv("AFSHA_HEAVY_MODEL", raising=False)
     expected_models = {
-        "groq": ("openai/gpt-oss-20b", "llama-3.3-70b-versatile"),
+        "groq": ("llama-3.3-70b-versatile", "llama-3.3-70b-versatile"),
         "gemini": ("gemini-2.5-flash", "gemini-2.5-flash"),
         "openrouter": (
             "meta-llama/llama-3.3-70b-instruct:free",
@@ -594,6 +594,35 @@ def test_run_shell_blocks_destructive_commands() -> None:
         run_shell("git push")
 
 
+def test_run_shell_accepts_command_argument_arrays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_run(arguments, **kwargs):
+        captured["arguments"] = arguments
+        captured.update(kwargs)
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr("skills.base_tools.subprocess.run", fake_run)
+
+    result = run_shell(["pytest", "-q"])
+
+    assert captured["arguments"] == ["pytest", "-q"]
+    assert captured.get("shell", False) is False
+    assert result["stdout"] == "ok"
+
+    schema_registry = SkillRegistry()
+    schema_registry.register(run_shell)
+    command_schema = schema_registry.tool_schemas()[0]["function"]["parameters"][
+        "properties"
+    ]["command"]
+    assert command_schema["anyOf"] == [
+        {"type": "string"},
+        {"type": "array", "items": {"type": "string"}},
+    ]
+
+
 def test_engine_feeds_tool_errors_back_for_recovery() -> None:
     skills = SkillRegistry()
     calls = 0
@@ -639,3 +668,149 @@ def test_engine_feeds_tool_errors_back_for_recovery() -> None:
     result = asyncio.run(AgentEngine(FakeGateway(), skills=skills).run("Try the tool."))
     assert result == "Recovered."
     assert calls == 2
+
+
+def test_engine_retries_groq_tool_use_failed_once_with_format_guidance() -> None:
+    http_error = type(
+        "BadRequest",
+        (Exception,),
+        {
+            "status_code": 400,
+            "response": SimpleNamespace(
+                status_code=400,
+                text='{"error":{"code":"tool_use_failed","message":"bad arguments"}}',
+            ),
+        },
+    )("Bad Request")
+    provider_error = GatewayError(
+        "groq",
+        [("https://api.groq.com/openai/v1", http_error)],
+    )
+    assert provider_error.tool_use_failed
+
+    class FakeGateway:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, messages, tools=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise provider_error
+            assert "valid JSON object" in messages[-1]["content"]
+            return {"choices": [{"message": {"role": "assistant", "content": "Recovered."}}]}
+
+    gateway = FakeGateway()
+
+    assert asyncio.run(
+        AgentEngine(gateway, skills=SkillRegistry()).run("Run the requested tool.")
+    ) == "Recovered."
+    assert gateway.calls == 2
+
+
+def test_engine_truncates_and_compacts_tool_outputs() -> None:
+    skills = SkillRegistry()
+    skills.register(lambda: "x" * 6_000, name="large_output")
+
+    def tool_call(call_id: str) -> dict[str, object]:
+        return {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": "large_output", "arguments": "{}"},
+        }
+
+    responses = [
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [tool_call("call-1")],
+                    }
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [tool_call("call-2")],
+                    }
+                }
+            ]
+        },
+        {"choices": [{"message": {"role": "assistant", "content": "Finished."}}]},
+    ]
+
+    class FakeGateway:
+        def __init__(self) -> None:
+            self.requests = []
+
+        async def complete(self, messages, tools=None):
+            self.requests.append([dict(message) for message in messages])
+            return responses.pop(0)
+
+    gateway = FakeGateway()
+
+    assert asyncio.run(AgentEngine(gateway, skills=skills).run("Collect the output.")) == "Finished."
+    second_tool_output = next(
+        message["content"]
+        for message in gateway.requests[1]
+        if message["role"] == "tool"
+    )
+    third_tool_outputs = [
+        message["content"]
+        for message in gateway.requests[2]
+        if message["role"] == "tool"
+    ]
+    assert len(second_tool_output) == 3_000
+    assert [len(content) for content in third_tool_outputs] == [200, 3_000]
+    assert sum(map(len, third_tool_outputs)) <= 5_000
+
+
+def test_engine_truncates_tool_error_outputs_too() -> None:
+    skills = SkillRegistry()
+
+    def fail() -> str:
+        raise RuntimeError("failure " * 1_000)
+
+    skills.register(fail)
+
+    class FakeGateway:
+        def __init__(self) -> None:
+            self.responses = [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "id": "call-1",
+                                        "type": "function",
+                                        "function": {"name": "fail", "arguments": "{}"},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"role": "assistant", "content": "Recovered."}}]},
+            ]
+            self.requests = []
+
+        async def complete(self, messages, tools=None):
+            self.requests.append([dict(message) for message in messages])
+            return self.responses.pop(0)
+
+    gateway = FakeGateway()
+
+    assert asyncio.run(
+        AgentEngine(gateway, skills=skills).run("Call the failing tool.")
+    ) == "Recovered."
+    tool_output = next(
+        message["content"]
+        for message in gateway.requests[1]
+        if message["role"] == "tool"
+    )
+    assert len(tool_output) == 3_000

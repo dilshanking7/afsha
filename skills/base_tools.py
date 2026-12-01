@@ -78,12 +78,18 @@ def list_dir(path: str = ".") -> list[str]:
 
 
 @register_skill
-def run_shell(command: str) -> dict[str, str | int]:
+def run_shell(command: str | list[str]) -> dict[str, str | int]:
     """Run one non-destructive local command in the workspace without a shell.
 
     Args:
-        command: A single command and its arguments; shell operators are not supported.
+        command: A command string or argument array; shell operators are not supported.
     """
+    if isinstance(command, list):
+        if any(not isinstance(argument, str) for argument in command):
+            raise TypeError("Command argument arrays may contain only strings.")
+        command = shlex.join(command)
+    elif not isinstance(command, str):
+        raise TypeError("Command must be a string or a list of strings.")
     if any(ord(character) < 32 and character not in "\t" for character in command):
         raise ValueError("Control characters and multiline commands are not allowed.")
     try:

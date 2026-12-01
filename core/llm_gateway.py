@@ -51,7 +51,7 @@ PROVIDERS: dict[str, Provider] = {
     "groq": Provider(
         "https://api.groq.com/openai/v1",
         "GROQ_API_KEY",
-        "openai/gpt-oss-20b",
+        "llama-3.3-70b-versatile",
         "llama-3.3-70b-versatile",
     ),
     "openrouter": Provider(
@@ -80,6 +80,7 @@ class GatewayError(RuntimeError):
     ) -> None:
         self.provider = provider
         self.failures = failures
+        self.tool_use_failed = any(_is_tool_use_failed(error) for _, error in failures)
         details = "; ".join(
             _format_request_failure(url, error) for url, error in failures
         )
@@ -435,6 +436,14 @@ def _status_code(error: Exception) -> int | None:
     response = getattr(error, "response", None)
     status = getattr(response, "status_code", None)
     return status if isinstance(status, int) else None
+
+
+def _is_tool_use_failed(error: Exception) -> bool:
+    if _status_code(error) != 400:
+        return False
+    response = getattr(error, "response", None)
+    body = getattr(response, "text", None) or getattr(error, "body", None)
+    return "tool_use_failed" in f"{body or ''} {error}".lower()
 
 
 def _should_fail_over(error: Exception) -> bool:

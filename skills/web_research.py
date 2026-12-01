@@ -14,7 +14,7 @@ from ddgs import DDGS
 from core.skill_registry import register_skill
 
 MAX_PAGE_BYTES = 2_000_000
-MAX_PAGE_CHARS = 20_000
+MAX_PAGE_CHARS = 2_500
 REQUEST_TIMEOUT = 12.0
 _REDIRECTS = {301, 302, 303, 307, 308}
 _SKIP_TAGS = {"script", "style", "noscript", "svg", "template"}
@@ -96,12 +96,12 @@ def _extract_text(content: str, content_type: str) -> str:
 
 
 @register_skill
-def web_search(query: str, max_results: int = 5) -> list[dict[str, str]]:
+def web_search(query: str, max_results: int = 3) -> list[dict[str, str]]:
     """Search the public web with DuckDuckGo and return concise source results.
 
     Args:
         query: A concise search query.
-        max_results: Number of results to return, from 1 through 10.
+        max_results: Number of results to return, from 1 through 10; defaults to 3.
     """
     if not query.strip():
         raise ValueError("Search query cannot be empty.")

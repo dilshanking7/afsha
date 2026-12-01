@@ -18,10 +18,14 @@ are available with `--provider` and `--model`.
 The interactive CLI supports `/skills`, `/memory [QUERY]`, `/models`, `/doctor`,
 and `/swarm <task>`. `/models` fetches the live model IDs available from the
 active provider; `python cli.py models` does the same. Default models are Groq
-`openai/gpt-oss-20b` / `llama-3.3-70b-versatile`, Gemini `gemini-2.5-flash`,
+`llama-3.3-70b-versatile`, Gemini `gemini-2.5-flash`,
 and OpenRouter `meta-llama/llama-3.3-70b-instruct:free`.
 Tool execution displays progress as tools run. The swarm processes tasks
 through Architect, Coder, and Reviewer roles.
+
+Web search defaults to three results, extracted webpage text is limited to
+2,500 characters, and each tool result sent back to the model is limited to
+3,000 characters; older tool results are compacted to keep context bounded.
 
 ## Web dashboard and API
 

@@ -72,6 +72,24 @@ def test_page_extraction_removes_script_and_collapses_layout() -> None:
     assert "secret" not in text
 
 
+def test_page_extraction_truncates_clean_text_to_2500_characters() -> None:
+    assert len(_extract_text("x" * 4_000, "text/plain")) == 2_500
+
+
+def test_web_search_defaults_to_three_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeDDGS:
+        def __init__(self, timeout: float) -> None:
+            pass
+
+        def text(self, query: str, max_results: int) -> list[dict[str, str]]:
+            assert max_results == 3
+            return []
+
+    monkeypatch.setattr(web_research, "DDGS", FakeDDGS)
+
+    assert web_research.web_search("short query") == []
+
+
 def test_web_search_normalizes_free_search_results(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
