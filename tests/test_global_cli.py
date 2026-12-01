@@ -6,11 +6,12 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+from rich.console import Console
 from typer.testing import CliRunner
 
 import cli
 from core.llm_gateway import LLMGateway
-from core.skill_registry import registry
+from core.skill_registry import SkillRegistry, registry
 from core.user_config import load_user_config, save_user_config, user_config_path
 
 
@@ -112,6 +113,55 @@ def test_cli_help_exposes_web_and_swarm_commands() -> None:
     assert result.exit_code == 0
     assert "web" in result.output
     assert "swarm" in result.output
+
+
+def test_startup_dashboard_shows_session_tools_and_compacts_for_narrow_terminals(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    skills = SkillRegistry()
+
+    def placeholder() -> str:
+        return "ok"
+
+    for name in (
+        "read_file",
+        "browser_navigate",
+        "web_search",
+        "git_status_diff",
+        "save_memory",
+        "security_scope",
+        "mcp_local_ping",
+    ):
+        skills.register(placeholder, name=name)
+
+    agent = SimpleNamespace(
+        gateway=SimpleNamespace(provider="groq"),
+        skills=skills,
+    )
+    monkeypatch.chdir(tmp_path)
+
+    for width in (120, 60):
+        rich_console = Console(record=True, width=width, color_system=None)
+        monkeypatch.setattr(cli, "console", rich_console)
+        cli._print_startup_dashboard(
+            agent,
+            "openai/gpt-oss-20b",
+            "abc12345",
+        )
+        output = rich_console.export_text()
+
+        assert "###" in output
+        assert "Afsha Agent v0.2.0" in output
+        assert "groq/openai/gpt-oss-20b" in output
+        assert "abc12345" in output
+        assert tmp_path.name in output
+        assert "Available Tools & Skills" in output
+        assert "read_file" in output
+        assert "browser_navigate" in output
+        assert "7 tools" in output
+        assert "1 skill" in output
+        assert "/help for commands" in output
 
 
 def test_one_shot_swarm_command_runs_and_closes_gateway(

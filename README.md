@@ -54,14 +54,19 @@ Invoke-WebRequest https://raw.githubusercontent.com/dilshanking7/afsha/main/inst
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-The installer creates an isolated `~\.afsha\venv`, adds `~\.afsha\bin` to the
-user PATH, and writes an `afsha.cmd` shim that launches `python -m cli` rather
-than the generated `afsha.exe`.
+The installer installs Afsha through `pipx`, removes pipx's `afsha.exe`
+launcher, and creates an `afsha.cmd` shim in pipx's executable directory. The
+shim invokes Afsha's pipx-managed Python environment directly; open a new
+terminal if the pipx executable directory was newly added to PATH.
 
 Relative file paths use the directory Afsha was launched from. Explicit
 absolute paths such as `E:\Projects\notes.txt` and `~/Desktop/notes.txt` are
 supported; operating-system directories, SSH private paths, and
 `~/.afsha/config.json` remain blocked.
+
+Interactive startup shows a Rich dashboard with the active provider/model,
+workspace, session ID, and categorized tools. Use `/help` to see the available
+commands.
 
 ## Install and run
 

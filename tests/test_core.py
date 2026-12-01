@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from openai import AsyncOpenAI
+from rich.console import Console
 from typer.testing import CliRunner
 
 import cli
@@ -623,12 +624,15 @@ def test_interactive_debug_toggle_installs_and_removes_gateway_callback(
 
     gateway = FakeGateway()
     agent = SimpleNamespace(gateway=gateway, skills=SkillRegistry())
-    prompts = iter(["/debug toggle", "/debug", "/debug toggle", "exit"])
+    prompts = iter(["/help", "/debug toggle", "/debug", "/debug toggle", "exit"])
+    output = Console(record=True, width=120, color_system=None)
+    monkeypatch.setattr(cli, "console", output)
     monkeypatch.setattr(cli.Prompt, "ask", lambda *args, **kwargs: next(prompts))
 
     asyncio.run(cli._interactive(agent))
 
     assert gateway.callbacks == [None, cli._print_gateway_debug, None]
+    assert "/provider NAME" in output.export_text()
 
 
 def test_cli_tool_warning_is_clean_and_visible(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -763,9 +767,9 @@ def test_windows_system_and_credential_paths_are_blocked() -> None:
 
 def test_language_mirroring_is_in_engine_and_each_swarm_role() -> None:
     instruction = (
-        "Always reply in the exact language and style the user uses "
+        "Always reply naturally in the exact language and tone the user uses "
         "(e.g., if the user writes in Hinglish, Hindi, or English, respond "
-        "naturally in that same language)."
+        "in that same language)."
     )
 
     assert instruction in DEFAULT_SYSTEM_PROMPT

@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 from typing import Optional
 
 import typer
-from rich.console import Console
+from rich import box
+from rich.columns import Columns
+from rich.console import Console, Group
+from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
+from rich.table import Table
+from rich.text import Text
 
 from core.engine import AgentEngine
 from core.llm_gateway import (
@@ -37,6 +43,31 @@ from skills.mcp_bridge import MCPBridge
 
 app = typer.Typer(help="Afsha — modular AI agent.", no_args_is_help=False)
 console = Console()
+APP_VERSION = "0.2.0"
+_BANNER_GLYPHS = {
+    "A": (" # ", "# #", "###", "# #", "# #"),
+    "E": ("###", "#  ", "## ", "#  ", "###"),
+    "F": ("###", "#  ", "## ", "#  ", "#  "),
+    "G": ("###", "#  ", "# #", "# #", "###"),
+    "H": ("# #", "# #", "###", "# #", "# #"),
+    "N": ("# #", "###", "###", "###", "# #"),
+    "S": ("###", "#  ", "###", "  #", "###"),
+    "T": ("###", " # ", " # ", " # ", " # "),
+    " ": ("   ", "   ", "   ", "   ", "   "),
+}
+_BANNER_GRADIENT = ("bright_cyan", "cyan", "blue", "magenta", "bright_magenta")
+_TOOL_CATEGORIES = (
+    "file",
+    "browser",
+    "web",
+    "git",
+    "memory",
+    "security",
+    "mcp",
+    "swarm",
+    "other",
+)
+_FILE_TOOLS = {"read_file", "write_file", "list_dir", "run_shell"}
 
 
 def _engine(
@@ -115,16 +146,156 @@ def _first_run_setup() -> None:
     console.print(f"User preferences saved to {user_config_path()}.")
 
 
+def _print_startup_banner() -> None:
+    rows = [
+        " ".join(_BANNER_GLYPHS[letter][row] for letter in "AFSHA AGENT")
+        for row in range(5)
+    ]
+    for row in rows:
+        line = Text()
+        for index, character in enumerate(row):
+            gradient_index = round(
+                index * (len(_BANNER_GRADIENT) - 1) / max(len(row) - 1, 1)
+            )
+            line.append(character, style=f"bold {_BANNER_GRADIENT[gradient_index]}")
+        console.print(line)
+
+
+def _tool_category(name: str) -> str:
+    if name in _FILE_TOOLS:
+        return "file"
+    if name.startswith("browser_"):
+        return "browser"
+    if name in {"web_search", "fetch_webpage"}:
+        return "web"
+    if name.startswith("git_"):
+        return "git"
+    if name in {"save_memory", "recall_memory"}:
+        return "memory"
+    if name.startswith("security_") or name in {
+        "local_hardening_audit",
+        "offline_file_inspect",
+    }:
+        return "security"
+    if name.startswith("mcp_"):
+        return "mcp"
+    return "other"
+
+
+def _module_skill_name(module_name: str) -> str:
+    prefix = "_afsha_skill_"
+    if module_name.startswith(prefix):
+        return module_name[len(prefix) :].rsplit("_", 1)[0]
+    return module_name
+
+
+def _print_startup_dashboard(
+    agent: AgentEngine,
+    model: str,
+    session_id: str,
+    *,
+    show_banner: bool = True,
+) -> None:
+    if show_banner:
+        console.print()
+        _print_startup_banner()
+
+    tools = list(agent.skills)
+    grouped: dict[str, list[str]] = {category: [] for category in _TOOL_CATEGORIES}
+    for skill in tools:
+        grouped[_tool_category(skill.name)].append(skill.name)
+    grouped["swarm"].append("/swarm <task>")
+    skill_modules = {_module_skill_name(skill.function.__module__) for skill in tools}
+
+    identity = Table.grid(padding=(0, 1))
+    identity.add_column()
+    identity.add_row(
+        Text(
+            "       /\\\n"
+            "      /__\\\n"
+            "     /|AF|\\\n"
+            "     \\|__|/\n"
+            "       ||",
+            style="bold bright_cyan",
+        )
+    )
+    identity.add_row(Text(f"Provider  {agent.gateway.provider}/{model}", style="cyan"))
+    identity.add_row(Text(f"Workspace {_shorten_path(os.getcwd(), 40)}", style="white"))
+    identity.add_row(Text(f"Session   {session_id}", style="dim"))
+
+    tools_table = Table(
+        box=None,
+        show_header=False,
+        expand=True,
+        padding=(0, 1),
+    )
+    tools_table.add_column("Category", style="bold cyan", no_wrap=True)
+    tools_table.add_column("Tools", overflow="fold")
+    for category in _TOOL_CATEGORIES:
+        names = sorted(grouped[category])
+        tools_table.add_row(
+            Text(category),
+            Text(", ".join(names) if names else "—", style="white" if names else "dim"),
+        )
+    tools_table.add_row(
+        Text(""),
+        Text(
+            f"{len(tools)} tools · {len(skill_modules)} "
+            f"{'skill' if len(skill_modules) == 1 else 'skills'} · /help for commands",
+            style="dim",
+        ),
+    )
+
+    left = Panel(identity, title="Afsha", box=box.ROUNDED, border_style="cyan")
+    right = Panel(
+        tools_table,
+        title="Available Tools & Skills",
+        box=box.ROUNDED,
+        border_style="magenta",
+    )
+    width = console.width
+    content = (
+        Columns([left, right], equal=False, expand=True, padding=1)
+        if width >= 100
+        else Group(left, right)
+    )
+    title = (
+        f"Afsha Agent v{APP_VERSION} · active · "
+        f"{agent.gateway.provider}/{model} · session {session_id}"
+    )
+    console.print(
+        Panel(
+            content,
+            title=title,
+            box=box.ROUNDED,
+            border_style="bright_cyan",
+            padding=(1, 1),
+        )
+    )
+    console.print("[dim]Type /help to view commands, or exit to leave the session.[/dim]")
+
+
+def _shorten_path(path: str, max_chars: int) -> str:
+    if len(path) <= max_chars:
+        return path
+    return "..." + path[-max_chars + 3 :]
+
+
 async def _start_interactive(agent: AgentEngine) -> None:
     model = await agent.gateway.resolve_model("")
-    console.print(
-        f"[bold cyan]Afsha[/bold cyan] — {agent.gateway.provider} "
-        f"({model}); type [bold]help[/bold] or [bold]exit[/bold]."
+    await _interactive(
+        agent,
+        model=model,
+        session_id=uuid.uuid4().hex[:8],
     )
-    await _interactive(agent)
 
 
-async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
+async def _interactive(
+    agent: AgentEngine,
+    load_mcp: bool = False,
+    model: str | None = None,
+    session_id: str | None = None,
+) -> None:
     bridge = MCPBridge()
     debug_enabled = False
     agent.gateway.set_debug_callback(None)
@@ -134,6 +305,11 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
             console.print(f"Loaded MCP tools: {', '.join(loaded) if loaded else 'none'}")
         except Exception as error:
             console.print(f"[red]MCP load error: {error}[/red]")
+    if model is None:
+        resolver = getattr(agent.gateway, "resolve_model", None)
+        model = await resolver("") if resolver else agent.gateway.select_model("")
+    session_id = session_id or uuid.uuid4().hex[:8]
+    _print_startup_dashboard(agent, model, session_id)
     while True:
         try:
             prompt = Prompt.ask("[green]You[/green]")
@@ -141,7 +317,7 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
             lowered = command.lower()
             if lowered in {"exit", "quit"}:
                 break
-            if lowered == "help":
+            if lowered in {"help", "/help"}:
                 console.print(
                     "[cyan]/provider NAME[/cyan] switch provider; "
                     "[cyan]/model NAME[/cyan] select a model; "
@@ -234,12 +410,30 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                 continue
             if lowered == "/auto":
                 agent.gateway.model = None
+                model = await agent.gateway.resolve_model("")
+                _print_startup_dashboard(
+                    agent,
+                    model,
+                    session_id,
+                    show_banner=False,
+                )
                 console.print(
                     f"Automatic routing enabled for [cyan]{agent.gateway.provider}[/cyan]."
                 )
                 continue
             if lowered.startswith("/model "):
                 agent.gateway.model = command.partition(" ")[2].strip() or None
+                model = (
+                    agent.gateway.model
+                    if agent.gateway.model
+                    else await agent.gateway.resolve_model("")
+                )
+                _print_startup_dashboard(
+                    agent,
+                    model,
+                    session_id,
+                    show_banner=False,
+                )
                 console.print(
                     "Automatic routing enabled."
                     if agent.gateway.model is None
@@ -261,6 +455,12 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                     _print_gateway_debug if debug_enabled else None
                 )
                 model = await agent.gateway.resolve_model("")
+                _print_startup_dashboard(
+                    agent,
+                    model,
+                    session_id,
+                    show_banner=False,
+                )
                 console.print(
                     f"Switched to [cyan]{agent.gateway.provider}[/cyan] "
                     f"({model})."
