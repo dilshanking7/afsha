@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -107,6 +108,57 @@ def test_engine_preserves_detailed_gateway_error() -> None:
         asyncio.run(AgentEngine(FailingGateway(), skills=SkillRegistry()).run("hello"))
 
     assert "token lacks model inference permission" in str(error.value)
+
+
+@pytest.mark.parametrize("response_format", ["sdk_object", "dict", "json_string"])
+def test_engine_normalizes_completion_response_formats(response_format: str) -> None:
+    skills = SkillRegistry()
+
+    def echo(value: str) -> str:
+        return value
+
+    skills.register(echo)
+    assistant_call = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "echo", "arguments": '{"value":"tool result"}'},
+            }
+        ],
+    }
+    final_message = {"role": "assistant", "content": "Finished.", "tool_calls": None}
+
+    def make_response(message):
+        if response_format == "sdk_object":
+            sdk_message = SimpleNamespace(
+                **message,
+                model_dump=lambda **_: message,
+            )
+            return SimpleNamespace(choices=[SimpleNamespace(message=sdk_message)])
+        payload = {"choices": [{"message": message}]}
+        return payload if response_format == "dict" else json.dumps(payload)
+
+    class FakeGateway:
+        def __init__(self) -> None:
+            self.responses = [make_response(assistant_call), make_response(final_message)]
+            self.requests = []
+
+        async def complete(self, messages, tools=None):
+            self.requests.append(messages)
+            return self.responses.pop(0)
+
+    gateway = FakeGateway()
+
+    result = asyncio.run(AgentEngine(gateway, skills=skills).run("Call echo."))
+
+    assert result == "Finished."
+    tool_message = next(
+        message for message in gateway.requests[1] if message["role"] == "tool"
+    )
+    assert tool_message["content"] == "tool result"
 
 
 def test_github_gateway_fails_over_to_legacy_endpoint(
