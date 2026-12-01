@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "afsha"
+version = "0.1.0"
+description = "A modular AI agent framework."
+requires-python = ">=3.10"
+dependencies = [
+    "openai>=1.40.0",
+    "rich>=13.7.0",
+    "typer>=0.12.0",
+]
+
+[project.scripts]
+afsha = "cli:main_entry"
+
+[tool.setuptools]
+py-modules = ["cli"]
+
+[tool.setuptools.packages.find]
+include = ["core*", "skills*"]
