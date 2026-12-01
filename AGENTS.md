@@ -17,6 +17,8 @@ testable, and explicit about their capabilities.
   skill a concise summary and document parameters in its docstring.
 - `core/engine.py` owns the async agent loop and tool-error recovery. Keep
   tools independent of model-specific response objects.
+- `core/swarm.py` sequences the Architect, Coder, and Reviewer roles. Keep role
+  prompts distinct and bound each role through the normal agent turn limit.
 - `core/memory.py` owns project-local persistent facts. Keep records
   workspace-scoped, bounded, and out of version control.
 - `skills/` contains plugins. Each skill should have a narrow responsibility,
@@ -34,6 +36,9 @@ testable, and explicit about their capabilities.
   `headers_env` for HTTPS transport credentials.
 - `cli.py` is an interface layer. Keep business logic in `core/` and tools in
   `skills/`.
+- `server.py` serves the dashboard and developer API. Bind to loopback by
+  default, never persist BYOK credentials, and keep chat history bounded.
+- The dashboard must render model and tool output as text, not executable HTML.
 
 ## Safety and reliability
 

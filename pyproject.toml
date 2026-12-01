@@ -9,17 +9,22 @@ description = "A modular AI agent framework."
 requires-python = ">=3.10"
 dependencies = [
     "ddgs>=9.0.0",
+    "fastapi>=0.110.0",
     "httpx>=0.27.0",
     "openai>=1.40.0",
     "rich>=13.7.0",
     "typer>=0.12.0",
+    "uvicorn[standard]>=0.27.0",
 ]
 
 [project.scripts]
 afsha = "cli:main_entry"
 
 [tool.setuptools]
-py-modules = ["cli"]
+py-modules = ["cli", "server"]
 
 [tool.setuptools.packages.find]
-include = ["core*", "skills*"]
+include = ["core*", "skills*", "web*"]
+
+[tool.setuptools.package-data]
+web = ["index.html"]

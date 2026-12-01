@@ -194,6 +194,7 @@ class LLMGateway:
         }
         if tools:
             request["tools"] = tools
+            request["tool_choice"] = "auto"
         attempts = [(self.base_url, self.client)]
         if not self._injected_client:
             attempts.extend(

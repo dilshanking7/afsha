@@ -161,6 +161,144 @@ def test_engine_normalizes_completion_response_formats(response_format: str) -> 
     assert tool_message["content"] == "tool result"
 
 
+def test_engine_retries_acknowledgment_without_an_answer() -> None:
+    class FakeGateway:
+        def __init__(self) -> None:
+            self.responses = [
+                {"choices": [{"message": {"role": "assistant", "content": "Afsha OK"}}]},
+                {"choices": [{"message": {"role": "assistant", "content": "Hello! How can I help?"}}]},
+            ]
+            self.messages = []
+
+        async def complete(self, messages, tools=None):
+            self.messages.append([dict(message) for message in messages])
+            return self.responses.pop(0)
+
+    gateway = FakeGateway()
+
+    answer = asyncio.run(
+        AgentEngine(gateway, skills=SkillRegistry()).run("Hii")
+    )
+
+    assert answer == "Hello! How can I help?"
+    assert len(gateway.messages) == 2
+    assert "only acknowledged" in gateway.messages[1][-1]["content"]
+
+
+def test_gateway_explicitly_sends_tool_schemas_and_auto_choice() -> None:
+    class FakeClient:
+        def __init__(self) -> None:
+            self.request = None
+
+            class Completions:
+                async def create(inner_self, **kwargs):
+                    self.request = kwargs
+                    return {"choices": [{"message": {"role": "assistant", "content": "done"}}]}
+
+            self.chat = SimpleNamespace(completions=Completions())
+
+    client = FakeClient()
+    gateway = LLMGateway(provider="github", client=client)
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "description": "Search the web.",
+                "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+            },
+        }
+    ]
+
+    asyncio.run(
+        gateway.complete(
+            [{"role": "user", "content": "Search the internet"}],
+            tools=tools,
+        )
+    )
+
+    assert client.request["tools"] == tools
+    assert client.request["tool_choice"] == "auto"
+
+
+def test_engine_runs_web_tool_then_returns_final_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from skills import web_research
+
+    class FakeDDGS:
+        def __init__(self, timeout: float) -> None:
+            pass
+
+        def text(self, query: str, max_results: int):
+            return [{"title": "Source", "href": "https://example.test", "body": "Evidence"}]
+
+    monkeypatch.setattr(web_research, "DDGS", FakeDDGS)
+    skills = SkillRegistry()
+    skills.register(web_research.web_search)
+    tool_response = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "search-1",
+                            "type": "function",
+                            "function": {
+                                "name": "web_search",
+                                "arguments": '{"query":"latest Afsha docs","max_results":1}',
+                            },
+                        }
+                    ],
+                }
+            }
+        ]
+    }
+    final_response = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "I found one source: https://example.test — Evidence.",
+                }
+            }
+        ]
+    }
+
+    class FakeGateway:
+        def __init__(self) -> None:
+            self.responses = [tool_response, final_response]
+            self.requests = []
+
+        async def complete(self, messages, tools=None):
+            self.requests.append((messages, tools))
+            return self.responses.pop(0)
+
+    gateway = FakeGateway()
+    calls = []
+
+    def on_tool_call(name: str, arguments: dict[str, object]) -> None:
+        calls.append((name, arguments))
+
+    answer = asyncio.run(
+        AgentEngine(gateway, skills=skills).run(
+            "Search the internet for the latest Afsha docs.",
+            on_tool_call=on_tool_call,
+        )
+    )
+
+    assert answer.startswith("I found one source:")
+    assert calls == [("web_search", {"query": "latest Afsha docs", "max_results": 1})]
+    assert len(gateway.requests) == 2
+    assert gateway.requests[0][1] == gateway.requests[1][1]
+    tool_message = next(
+        message for message in gateway.requests[1][0] if message["role"] == "tool"
+    )
+    assert "Evidence" in tool_message["content"]
+
+
 def test_github_gateway_fails_over_to_legacy_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

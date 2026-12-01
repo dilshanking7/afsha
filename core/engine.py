@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+import inspect
+import re
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 from core.llm_gateway import GatewayError, LLMGateway
@@ -13,7 +15,14 @@ DEFAULT_SYSTEM_PROMPT = (
     "You are Afsha, a helpful software-development assistant. Use available tools when "
     "they are useful. Consult recall_memory for relevant project history and preferences; "
     "save durable new facts with save_memory. If a tool reports an error, inspect it and "
-    "try a corrected call."
+    "try a corrected call. Answer the user's actual request instead of merely acknowledging "
+    "it. For live internet research, use web_search and fetch_webpage when available. "
+    "Provide a clear, useful final response after tool execution."
+)
+_ACKNOWLEDGMENTS = {"ok", "okay", "sure", "got it", "understood", "done"}
+_ACK_ONLY_REQUEST = re.compile(
+    r"\b(?:reply|respond|say|output|return)\b.{0,30}\b(?:exactly\s+)?(?:ok|okay)\b",
+    re.IGNORECASE,
 )
 
 
@@ -137,12 +146,19 @@ class AgentEngine:
         self,
         prompt: str,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        history: Sequence[Mapping[str, Any]] | None = None,
+        on_tool_call: Callable[
+            [str, dict[str, Any]],
+            Awaitable[None] | None,
+        ] | None = None,
     ) -> str:
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt},
-        ]
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for item in history or ():
+            if item.get("role") in {"user", "assistant"} and isinstance(item.get("content"), str):
+                messages.append({"role": item["role"], "content": item["content"]})
+        messages.append({"role": "user", "content": prompt})
         recovery_rounds = 0
+        acknowledgement_retries = 0
 
         for _ in range(self.max_turns):
             try:
@@ -157,13 +173,44 @@ class AgentEngine:
             tool_calls = message.get("tool_calls", [])
             if not tool_calls:
                 content = message.get("content")
-                return content if isinstance(content, str) else ""
+                answer = content if isinstance(content, str) else ""
+                normalized_answer = answer.strip().lower().rstrip("!.")
+                if normalized_answer.startswith("afsha "):
+                    normalized_answer = normalized_answer.removeprefix("afsha ").strip()
+                if (
+                    (not normalized_answer or normalized_answer in _ACKNOWLEDGMENTS)
+                    and not _ACK_ONLY_REQUEST.search(prompt)
+                ):
+                    if acknowledgement_retries:
+                        raise RuntimeError(
+                            "The model returned only an acknowledgment instead of answering."
+                        )
+                    acknowledgement_retries += 1
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your previous response only acknowledged the request. "
+                                "Please answer the original user request directly, use the "
+                                "available tools if they are needed, and do not reply with "
+                                "only an acknowledgment."
+                            ),
+                        }
+                    )
+                    continue
+                return answer
 
             had_error = False
             for tool_call in tool_calls:
                 function = tool_call["function"]
                 try:
                     arguments = json.loads(function["arguments"] or "{}")
+                    if not isinstance(arguments, dict):
+                        raise TypeError("Tool arguments must be a JSON object.")
+                    if on_tool_call:
+                        callback_result = on_tool_call(function["name"], arguments)
+                        if inspect.isawaitable(callback_result):
+                            await callback_result
                     result = await self.skills.execute(function["name"], arguments)
                     content = tool_result_text(result)
                 except Exception as error:

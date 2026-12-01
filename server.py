@@ -1,0 +1,129 @@
+"""Loopback-only FastAPI dashboard and developer API."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field, SecretStr
+
+from core.engine import AgentEngine
+from core.llm_gateway import GatewayError, LLMGateway, PROVIDERS
+from core.skill_registry import load_skills, registry
+
+WEB_ROOT = Path(__file__).resolve().parent / "web"
+MAX_SESSIONS = 128
+MAX_HISTORY_MESSAGES = 20
+
+app = FastAPI(title="Afsha Developer API", version="0.1.0")
+_sessions: dict[str, list[dict[str, str]]] = {}
+_session_locks: dict[str, asyncio.Lock] = {}
+load_skills()
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=20_000)
+    session_id: UUID | None = None
+    provider: str = "auto"
+    model: str | None = Field(default=None, max_length=200)
+    api_key: SecretStr | None = None
+
+
+@app.get("/")
+async def dashboard() -> FileResponse:
+    return FileResponse(WEB_ROOT / "index.html")
+
+
+@app.get("/api/skills")
+async def list_skills() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": skill.name,
+            "description": skill.description,
+            "parameters": skill.parameters,
+        }
+        for skill in registry
+    ]
+
+
+@app.get("/api/providers")
+async def list_providers() -> dict[str, Any]:
+    return {
+        "default": LLMGateway._select_provider(None),
+        "providers": list(PROVIDERS),
+    }
+
+
+@app.post("/api/chat")
+async def chat(request: ChatRequest) -> dict[str, Any]:
+    prompt = request.message.strip()
+    if not prompt:
+        raise HTTPException(status_code=422, detail="Message cannot be blank.")
+    session_id = str(request.session_id or uuid4())
+    if session_id not in _sessions and len(_sessions) >= MAX_SESSIONS:
+        oldest = next(iter(_sessions))
+        _sessions.pop(oldest, None)
+        _session_locks.pop(oldest, None)
+    history = _sessions.setdefault(session_id, [])
+    lock = _session_locks.setdefault(session_id, asyncio.Lock())
+    provider = (
+        LLMGateway._select_provider(None)
+        if request.provider == "auto"
+        else request.provider
+    )
+    api_key = request.api_key.get_secret_value() if request.api_key else None
+    if api_key and request.provider == "auto" and provider == "ollama":
+        raise HTTPException(
+            status_code=400,
+            detail="Select a hosted provider before supplying a BYOK API key.",
+        )
+    try:
+        gateway = LLMGateway(
+            provider=provider,
+            model=request.model,
+            api_key=api_key,
+        )
+    except (RuntimeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    tools_called: list[str] = []
+
+    def report_tool(name: str, arguments: dict[str, Any]) -> None:
+        tools_called.append(name)
+
+    async with lock:
+        try:
+            answer = await AgentEngine(gateway).run(
+                prompt,
+                history=history,
+                on_tool_call=report_tool,
+            )
+        except (GatewayError, RuntimeError) as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+        finally:
+            await gateway.client.close()
+        history.extend(
+            [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": answer},
+            ]
+        )
+        del history[:-MAX_HISTORY_MESSAGES]
+    return {
+        "session_id": session_id,
+        "answer": answer,
+        "tools_called": tools_called,
+    }
+
+
+def main() -> None:
+    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

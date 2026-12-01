@@ -13,6 +13,7 @@ from core.engine import AgentEngine
 from core.llm_gateway import LLMGateway, ModelRouter, PROVIDERS, diagnose_providers
 from core.memory import recall_memory
 from core.skill_registry import load_skills, registry
+from core.swarm import AgentSwarm
 from skills.mcp_bridge import MCPBridge
 
 app = typer.Typer(help="Afsha — modular AI agent.", no_args_is_help=False)
@@ -76,7 +77,8 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                     "[cyan]/skills[/cyan] list tools; "
                     "[cyan]/memory [QUERY][/cyan] recall memories; "
                     "[cyan]/mcp load[/cyan] load trusted MCP tools; "
-                    "[cyan]/doctor[/cyan] check provider connectivity."
+                    "[cyan]/doctor[/cyan] check provider connectivity; "
+                    "[cyan]/swarm TASK[/cyan] run architect/coder/reviewer."
                 )
                 continue
             if lowered == "/skills":
@@ -97,6 +99,24 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                     )
                 except Exception as error:
                     console.print(f"[red]MCP load error: {error}[/red]")
+                continue
+            if lowered == "/swarm":
+                console.print("Usage: /swarm <task>")
+                continue
+            if lowered.startswith("/swarm "):
+                task = command.partition(" ")[2].strip()
+                if not task:
+                    console.print("Usage: /swarm <task>")
+                    continue
+                swarm = AgentSwarm(agent.gateway, agent.skills)
+                result = await swarm.run(
+                    task,
+                    on_tool_call=_tool_progress,
+                    on_role_start=lambda role: console.print(
+                        f"[bold blue]Swarm role: {role}[/bold blue]"
+                    ),
+                )
+                console.print(f"[bold magenta]Swarm result[/bold magenta] {result}")
                 continue
             if lowered == "/auto":
                 agent.gateway.model = None
@@ -128,11 +148,28 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                     f"({agent.gateway.select_model('')})."
                 )
                 continue
-            response = await agent.run(prompt)
+            response = await agent.run(prompt, on_tool_call=_tool_progress)
             console.print(f"[bold magenta]Afsha[/bold magenta] {response}")
         except Exception as error:
             console.print(f"[red]Afsha error: {error}[/red]")
     await bridge.close()
+
+
+def _tool_progress(name: str, arguments: dict[str, object]) -> None:
+    preview: list[str] = []
+    for key, value in arguments.items():
+        if any(secret in key.lower() for secret in ("key", "token", "password", "secret")):
+            rendered = "'<redacted>'"
+        elif key in {"content", "command"}:
+            rendered = "'<omitted>'"
+        else:
+            rendered = repr(value)
+            if len(rendered) > 100:
+                rendered = rendered[:97] + "..."
+        preview.append(f"{key}={rendered}")
+    console.print(
+        f"[cyan]⚙️ Calling tool: {name}({', '.join(preview)})[/cyan]"
+    )
 
 
 @app.command("skills")
