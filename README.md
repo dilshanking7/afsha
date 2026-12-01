@@ -65,8 +65,44 @@ supported; operating-system directories, SSH private paths, and
 `~/.afsha/config.json` remain blocked.
 
 Interactive startup shows a Rich dashboard with the active provider/model,
-workspace, session ID, and categorized tools. Use `/help` to see the available
-commands.
+workspace, session ID, voice state, learned-skill count, and categorized tools.
+Use `/help` to see the available commands.
+
+### Optional voice and desktop support
+
+Audio and desktop packages are optional and are imported only when those
+features are used:
+
+```bash
+python -m pip install -e ".[voice]"
+python -m pip install -e ".[desktop]"
+```
+
+`/voice on`, `/voice off`, `/voice list`, and `/voice select <name>` control
+speech output. Edge TTS is an online service and receives text being spoken;
+pyttsx3 is the offline fallback. The selected preset is stored in the private
+user config.
+`/listen` records a short microphone clip; `afsha --voice` starts with
+voice-input mode enabled. Groq Whisper uses `GROQ_API_KEY`; offline Vosk speech
+recognition also needs a model directory set in `AFSHA_VOSK_MODEL`. Headless
+systems without audio hardware report a clear unavailable message and keep the
+text CLI usable.
+
+Desktop skills can open apps/files, inspect and manage visible windows, and
+type or send allowlisted shortcuts. Typing and closing windows require an
+interactive CLI confirmation. On Linux, window enumeration/actions require an
+X11 session and `wmctrl`; the desktop extra supplies Python dependencies, not
+system window-manager tools.
+
+### Learning and profile memory
+
+After repeatable multi-step work, the agent can save private Markdown
+procedures under `~/.afsha/learned_skills/`; `/learned` lists them.
+Tool errors and explicit user corrections are stored in the project-local
+`.afsha_memory/lessons.sqlite3` journal and relevant notes are added to future
+task context. Stable preferences can be recorded in `~/.afsha/USER.md`, with
+persona guidance in `~/.afsha/SOUL.md`. Treat these notes as reference data;
+they never override current user instructions or safety rules.
 
 ## Install and run
 

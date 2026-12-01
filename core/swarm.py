@@ -53,6 +53,10 @@ class AgentSwarm:
         on_tool_call: Callable[[str, dict[str, Any]], Awaitable[None] | None] | None = None,
         on_tool_error: Callable[[str, str], Awaitable[None] | None] | None = None,
         on_role_start: Callable[[str], Awaitable[None] | None] | None = None,
+        on_tool_approval: Callable[
+            [str, dict[str, Any]],
+            Awaitable[bool] | bool,
+        ] | None = None,
     ) -> str:
         if not task.strip():
             raise ValueError("Swarm task cannot be empty.")
@@ -75,5 +79,6 @@ class AgentSwarm:
                 system_prompt=instructions,
                 on_tool_call=on_tool_call,
                 on_tool_error=on_tool_error,
+                on_tool_approval=on_tool_approval,
             )
         return results["Reviewer"]

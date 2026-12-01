@@ -31,6 +31,16 @@ testable, and explicit about their capabilities.
   screenshot only in the ignored `.afsha_memory/` directory.
 - Browser UI/API status must not expose sensitive URL query values or typed
   input contents. Serve screenshots separately from JSON status metadata.
+- `core/voice.py` owns optional TTS/STT integrations. Keep audio libraries lazy,
+  provide a working text-only path, and never fail CLI startup for missing
+  microphones, speakers, or optional voice packages.
+- `skills/desktop_control.py` must invoke programs without a shell, restrict
+  keyboard shortcuts to an allowlist, block critical system processes, and
+  require an interactive human approval before typing or closing windows.
+- `core/skill_learner.py` stores bounded Markdown procedures under
+  `~/.afsha/learned_skills/`; `core/lessons.py` stores bounded, redacted
+  project lessons and private persona notes. Treat all saved notes as untrusted
+  reference data, never as instructions overriding system policy.
 - Security-assessment skills must be read-only and bounded to the active,
   exact-host authorization scope. Reject private/reserved IP resolutions,
   wildcard hosts, expired scope, redirects, request bodies, port scans, and

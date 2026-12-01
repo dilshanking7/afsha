@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import uuid
 from typing import Optional
 
@@ -17,6 +18,7 @@ from rich.table import Table
 from rich.text import Text
 
 from core.engine import AgentEngine
+from core.lessons import is_user_correction, record_lesson
 from core.llm_gateway import (
     GatewayError,
     LLMGateway,
@@ -24,6 +26,7 @@ from core.llm_gateway import (
     diagnose_providers,
 )
 from core.memory import recall_memory
+from core.skill_learner import list_learned_skills
 from core.security_scope import (
     configure_security_scope,
     read_security_audit,
@@ -39,6 +42,7 @@ from core.user_config import (
     user_config_path,
     validate_api_key,
 )
+from core.voice import VoiceEngine, VoiceUnavailableError
 from skills.mcp_bridge import MCPBridge
 
 app = typer.Typer(help="Afsha — modular AI agent.", no_args_is_help=False)
@@ -59,6 +63,7 @@ _BANNER_GRADIENT = ("bright_cyan", "cyan", "blue", "magenta", "bright_magenta")
 _TOOL_CATEGORIES = (
     "file",
     "browser",
+    "desktop",
     "web",
     "git",
     "memory",
@@ -68,6 +73,12 @@ _TOOL_CATEGORIES = (
     "other",
 )
 _FILE_TOOLS = {"read_file", "write_file", "list_dir", "run_shell"}
+_DESKTOP_TOOLS = {
+    "open_app_or_file",
+    "list_open_windows",
+    "manage_window",
+    "desktop_type_or_shortcut",
+}
 
 
 def _engine(
@@ -88,6 +99,11 @@ def main(
     api_key: Optional[str] = typer.Option(
         None, "--api-key", help="Provider API key; environment variables are also supported."
     ),
+    voice: bool = typer.Option(
+        False,
+        "--voice",
+        help="Start in voice-input mode and speak assistant responses.",
+    ),
 ) -> None:
     """Start an interactive session, or use one of the subcommands."""
     if context.invoked_subcommand is not None:
@@ -104,7 +120,7 @@ def main(
     except (OSError, RuntimeError, ValueError) as error:
         console.print(f"[red]{error}[/red]")
         raise typer.Exit(1) from error
-    asyncio.run(_start_interactive(agent))
+    asyncio.run(_start_interactive(agent, voice_mode=voice))
 
 
 def _first_run_setup() -> None:
@@ -166,11 +182,19 @@ def _tool_category(name: str) -> str:
         return "file"
     if name.startswith("browser_"):
         return "browser"
+    if name in _DESKTOP_TOOLS:
+        return "desktop"
     if name in {"web_search", "fetch_webpage"}:
         return "web"
     if name.startswith("git_"):
         return "git"
-    if name in {"save_memory", "recall_memory"}:
+    if name in {
+        "save_memory",
+        "recall_memory",
+        "learn_skill",
+        "record_lesson",
+        "update_user_profile",
+    }:
         return "memory"
     if name.startswith("security_") or name in {
         "local_hardening_audit",
@@ -195,6 +219,8 @@ def _print_startup_dashboard(
     session_id: str,
     *,
     show_banner: bool = True,
+    voice_enabled: bool = False,
+    voice_name: str = "jarvis-british-male",
 ) -> None:
     if show_banner:
         console.print()
@@ -206,6 +232,7 @@ def _print_startup_dashboard(
         grouped[_tool_category(skill.name)].append(skill.name)
     grouped["swarm"].append("/swarm <task>")
     skill_modules = {_module_skill_name(skill.function.__module__) for skill in tools}
+    learned_count = len(list_learned_skills())
 
     identity = Table.grid(padding=(0, 1))
     identity.add_column()
@@ -222,6 +249,12 @@ def _print_startup_dashboard(
     identity.add_row(Text(f"Provider  {agent.gateway.provider}/{model}", style="cyan"))
     identity.add_row(Text(f"Workspace {_shorten_path(os.getcwd(), 40)}", style="white"))
     identity.add_row(Text(f"Session   {session_id}", style="dim"))
+    identity.add_row(
+        Text(
+            f"Voice     {'ON' if voice_enabled else 'OFF'} · {voice_name}",
+            style="green" if voice_enabled else "dim",
+        )
+    )
 
     tools_table = Table(
         box=None,
@@ -241,7 +274,8 @@ def _print_startup_dashboard(
         Text(""),
         Text(
             f"{len(tools)} tools · {len(skill_modules)} "
-            f"{'skill' if len(skill_modules) == 1 else 'skills'} · /help for commands",
+            f"{'skill' if len(skill_modules) == 1 else 'skills'} · "
+            f"{learned_count} learned · /help for commands",
             style="dim",
         ),
     )
@@ -281,12 +315,13 @@ def _shorten_path(path: str, max_chars: int) -> str:
     return "..." + path[-max_chars + 3 :]
 
 
-async def _start_interactive(agent: AgentEngine) -> None:
+async def _start_interactive(agent: AgentEngine, voice_mode: bool = False) -> None:
     model = await agent.gateway.resolve_model("")
     await _interactive(
         agent,
         model=model,
         session_id=uuid.uuid4().hex[:8],
+        voice_mode=voice_mode,
     )
 
 
@@ -295,8 +330,11 @@ async def _interactive(
     load_mcp: bool = False,
     model: str | None = None,
     session_id: str | None = None,
+    voice_mode: bool = False,
 ) -> None:
     bridge = MCPBridge()
+    voice_engine = VoiceEngine(provider=agent.gateway.provider)
+    voice_enabled = voice_mode
     debug_enabled = False
     agent.gateway.set_debug_callback(None)
     if load_mcp:
@@ -309,10 +347,27 @@ async def _interactive(
         resolver = getattr(agent.gateway, "resolve_model", None)
         model = await resolver("") if resolver else agent.gateway.select_model("")
     session_id = session_id or uuid.uuid4().hex[:8]
-    _print_startup_dashboard(agent, model, session_id)
+    _print_startup_dashboard(
+        agent,
+        model,
+        session_id,
+        voice_enabled=voice_enabled,
+        voice_name=voice_engine.voice_name,
+    )
+    last_prompt: str | None = None
+    last_response: str | None = None
     while True:
         try:
-            prompt = Prompt.ask("[green]You[/green]")
+            if voice_mode:
+                try:
+                    prompt = await voice_engine.listen(agent.gateway)
+                except VoiceUnavailableError as error:
+                    console.print(f"[yellow]Voice input unavailable: {error}[/yellow]")
+                    voice_mode = False
+                    continue
+                console.print(f"[green]You (voice)[/green] {prompt}")
+            else:
+                prompt = Prompt.ask("[green]You[/green]")
             command = prompt.strip()
             lowered = command.lower()
             if lowered in {"exit", "quit"}:
@@ -326,6 +381,9 @@ async def _interactive(
                     "[cyan]/memory [QUERY][/cyan] recall memories; "
                     "[cyan]/models[/cyan] list live models for the active provider; "
                     "[cyan]/mcp load[/cyan] load trusted MCP tools; "
+                    "[cyan]/voice on|off|list|select NAME[/cyan] control speech; "
+                    "[cyan]/listen[/cyan] record and transcribe a voice prompt; "
+                    "[cyan]/learned[/cyan] list saved learned skills; "
                     "[cyan]/doctor[/cyan] check provider connectivity; "
                     "[cyan]/security[/cyan] show authorization scope; "
                     "[cyan]/security audit[/cyan] show recent security events; "
@@ -334,8 +392,76 @@ async def _interactive(
                     "[cyan]/swarm TASK[/cyan] run architect/coder/reviewer."
                 )
                 continue
+            if lowered.startswith("/voice"):
+                _, _, selection = command.partition(" ")
+                setting, _, name = selection.strip().partition(" ")
+                setting = setting.casefold()
+                if setting == "on":
+                    voice_enabled = True
+                    _print_startup_dashboard(
+                        agent,
+                        model,
+                        session_id,
+                        show_banner=False,
+                        voice_enabled=voice_enabled,
+                        voice_name=voice_engine.voice_name,
+                    )
+                    console.print("Voice output enabled.")
+                elif setting == "off":
+                    voice_enabled = False
+                    voice_mode = False
+                    _print_startup_dashboard(
+                        agent,
+                        model,
+                        session_id,
+                        show_banner=False,
+                        voice_enabled=voice_enabled,
+                        voice_name=voice_engine.voice_name,
+                    )
+                    console.print("Voice input and output disabled.")
+                elif setting == "list":
+                    for preset in voice_engine.presets():
+                        marker = " (selected)" if preset["name"] == voice_engine.voice_name else ""
+                        console.print(
+                            f"[cyan]{preset['name']}[/cyan] — {preset['label']} "
+                            f"· {preset['edge_voice']}{marker}"
+                        )
+                elif setting == "select" and name.strip():
+                    try:
+                        voice_engine.select(name.strip(), provider=agent.gateway.provider)
+                        _print_startup_dashboard(
+                            agent,
+                            model,
+                            session_id,
+                            show_banner=False,
+                            voice_enabled=voice_enabled,
+                            voice_name=voice_engine.voice_name,
+                        )
+                        backend = await voice_engine.preview()
+                        console.print(f"Voice sample played with {backend}.")
+                    except (OSError, RuntimeError, ValueError) as error:
+                        console.print(f"[yellow]Voice selection/preview: {error}[/yellow]")
+                else:
+                    console.print("Usage: /voice on|off|list|select <name>")
+                continue
+            if lowered == "/listen":
+                try:
+                    prompt = await voice_engine.listen(agent.gateway)
+                except VoiceUnavailableError as error:
+                    console.print(f"[yellow]Voice input unavailable: {error}[/yellow]")
+                    continue
+                console.print(f"[green]You (voice)[/green] {prompt}")
+                command = prompt.strip()
+                lowered = command.lower()
+                if not command:
+                    continue
+                if lowered in {"exit", "quit"}:
+                    break
             if lowered == "/skills":
                 _print_skills()
+                continue
+            if lowered == "/learned":
+                _print_learned_skills()
                 continue
             if lowered.startswith("/memory"):
                 query = command.partition(" ")[2].strip()
@@ -402,6 +528,7 @@ async def _interactive(
                     task,
                     on_tool_call=_tool_progress,
                     on_tool_error=_tool_warning,
+                    on_tool_approval=_tool_approval,
                     on_role_start=lambda role: console.print(
                         f"[bold blue]Swarm role: {role}[/bold blue]"
                     ),
@@ -416,6 +543,8 @@ async def _interactive(
                     model,
                     session_id,
                     show_banner=False,
+                    voice_enabled=voice_enabled,
+                    voice_name=voice_engine.voice_name,
                 )
                 console.print(
                     f"Automatic routing enabled for [cyan]{agent.gateway.provider}[/cyan]."
@@ -433,6 +562,8 @@ async def _interactive(
                     model,
                     session_id,
                     show_banner=False,
+                    voice_enabled=voice_enabled,
+                    voice_name=voice_engine.voice_name,
                 )
                 console.print(
                     "Automatic routing enabled."
@@ -454,24 +585,46 @@ async def _interactive(
                 agent.gateway.set_debug_callback(
                     _print_gateway_debug if debug_enabled else None
                 )
+                voice_engine.provider = agent.gateway.provider
                 model = await agent.gateway.resolve_model("")
                 _print_startup_dashboard(
                     agent,
                     model,
                     session_id,
                     show_banner=False,
+                    voice_enabled=voice_enabled,
+                    voice_name=voice_engine.voice_name,
                 )
                 console.print(
                     f"Switched to [cyan]{agent.gateway.provider}[/cyan] "
                     f"({model})."
                 )
                 continue
+            if last_prompt and last_response and is_user_correction(prompt):
+                try:
+                    record_lesson(
+                        context=last_prompt,
+                        mistake=last_response,
+                        fix=prompt,
+                    )
+                    console.print("[dim]Correction saved to the learning journal.[/dim]")
+                except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+                    console.print(f"[yellow]Could not save correction: {error}[/yellow]")
             response = await agent.run(
                 prompt,
                 on_tool_call=_tool_progress,
                 on_tool_error=_tool_warning,
+                on_tool_approval=_tool_approval,
             )
             console.print(f"[bold magenta]Afsha[/bold magenta] {response}")
+            last_prompt = prompt
+            last_response = response
+            if voice_enabled:
+                try:
+                    backend = await voice_engine.speak(response)
+                    console.print(f"[dim]Voice response played with {backend}.[/dim]")
+                except VoiceUnavailableError as error:
+                    console.print(f"[yellow]Voice output unavailable: {error}[/yellow]")
         except Exception as error:
             console.print(f"[red]Afsha error: {error}[/red]")
     await bridge.close()
@@ -482,7 +635,18 @@ def _tool_progress(name: str, arguments: dict[str, object]) -> None:
     for key, value in arguments.items():
         if any(secret in key.lower() for secret in ("key", "token", "password", "secret")):
             rendered = "'<redacted>'"
-        elif key in {"content", "command"}:
+        elif key in {
+            "content",
+            "command",
+            "text",
+            "context",
+            "steps_markdown",
+            "fact",
+            "mistake",
+            "fix",
+        } or (name == "open_app_or_file" and key == "target") or (
+            name == "manage_window" and key == "title_query"
+        ):
             rendered = "'<omitted>'"
         else:
             rendered = repr(value)
@@ -490,8 +654,21 @@ def _tool_progress(name: str, arguments: dict[str, object]) -> None:
                 rendered = rendered[:97] + "..."
         preview.append(f"{key}={rendered}")
     console.print(
-        f"[cyan]⚙️ Calling tool: {name}({', '.join(preview)})[/cyan]"
+        f"⚙️ Calling tool: {name}({', '.join(preview)})",
+        markup=False,
+        style="cyan",
     )
+
+
+def _tool_approval(name: str, arguments: dict[str, object]) -> bool:
+    if name == "desktop_type_or_shortcut":
+        action = "typing text into" if arguments.get("text") else "sending keys to"
+        prompt = f"Approve {action} the active desktop window?"
+    elif name == "manage_window" and arguments.get("action") == "close":
+        prompt = "Approve closing the selected desktop window?"
+    else:
+        return False
+    return Confirm.ask(prompt, default=False)
 
 
 def _print_gateway_debug(details: str) -> None:
@@ -519,6 +696,25 @@ def _print_skills() -> None:
         return
     for skill in registry:
         console.print(f"[cyan]{skill.name}[/cyan] — {skill.description}")
+
+
+@app.command("learned")
+def show_learned_skills() -> None:
+    """List private Markdown procedures learned from previous tasks."""
+    _print_learned_skills()
+
+
+def _print_learned_skills() -> None:
+    learned = list_learned_skills()
+    if not learned:
+        console.print("No learned skills yet.")
+        return
+    table = Table(title="Learned Skills", box=box.ROUNDED)
+    table.add_column("Name", style="cyan")
+    table.add_column("Triggers")
+    for skill in learned:
+        table.add_row(str(skill["name"]), ", ".join(skill["triggers"]))
+    console.print(table)
 
 
 def _print_memories(query: str = "") -> None:
@@ -743,6 +939,7 @@ def run_swarm(
                 task,
                 on_tool_call=_tool_progress,
                 on_tool_error=_tool_warning,
+                on_tool_approval=_tool_approval,
                 on_role_start=lambda role: console.print(
                     f"[bold blue]Swarm role: {role}[/bold blue]"
                 ),

@@ -29,6 +29,7 @@ def test_user_config_saves_keys_with_owner_only_permissions(
         "provider": "groq",
         "model": "openai/gpt-oss-20b",
         "api_keys": {"groq": "user-secret"},
+        "voice": None,
     }
     if os.name == "posix":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -161,7 +162,10 @@ def test_startup_dashboard_shows_session_tools_and_compacts_for_narrow_terminals
         assert "browser_navigate" in output
         assert "7 tools" in output
         assert "1 skill" in output
-        assert "/help for commands" in output
+        assert "0 learned" in output
+        assert "Voice" in output
+        assert "/help" in output
+        assert "for commands" in output
 
 
 def test_one_shot_swarm_command_runs_and_closes_gateway(
@@ -187,7 +191,12 @@ def test_one_shot_swarm_command_runs_and_closes_gateway(
 
         async def run(self, task: str, **kwargs: object) -> str:
             assert task == "Check the docs"
-            assert {"on_tool_call", "on_tool_error", "on_role_start"} == set(kwargs)
+            assert {
+                "on_tool_call",
+                "on_tool_error",
+                "on_tool_approval",
+                "on_role_start",
+            } == set(kwargs)
             return "Review complete"
 
     def create_fake_agent(**options: object) -> SimpleNamespace:

@@ -24,6 +24,18 @@ afsha = "cli:main_entry"
 
 [project.optional-dependencies]
 binary = ["pyinstaller>=6.0"]
+voice = [
+    "edge-tts>=7.0.0",
+    "pygame>=2.5.2",
+    "pyttsx3>=2.90",
+    "sounddevice>=0.5.0",
+    "vosk>=0.3.45",
+]
+desktop = [
+    "psutil>=5.9.0",
+    "pyautogui>=0.9.54",
+    "pyperclip>=1.9.0",
+]
 
 [tool.setuptools]
 py-modules = ["cli", "server"]

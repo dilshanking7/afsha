@@ -12,6 +12,7 @@ from typing import Any, Mapping
 _PROVIDERS = {"github", "gemini", "groq", "openrouter", "ollama"}
 _MAX_KEY_LENGTH = 8_192
 _MAX_MODEL_LENGTH = 200
+_VOICE_PATTERN = re.compile(r"^[a-z0-9-]{2,64}$")
 
 
 def user_config_path() -> Path:
@@ -27,7 +28,7 @@ def load_user_config() -> dict[str, Any]:
     try:
         contents = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return {"provider": None, "model": None, "api_keys": {}}
+        return {"provider": None, "model": None, "api_keys": {}, "voice": None}
     except OSError as error:
         raise RuntimeError(f"Unable to read Afsha user config: {error}") from error
 
@@ -50,6 +51,11 @@ def load_user_config() -> dict[str, Any]:
         not isinstance(model, str) or len(model) > _MAX_MODEL_LENGTH
     ):
         raise ValueError("Afsha user config contains an invalid model preference.")
+    voice = raw.get("voice")
+    if voice is not None and (
+        not isinstance(voice, str) or not _VOICE_PATTERN.fullmatch(voice)
+    ):
+        raise ValueError("Afsha user config contains an invalid voice preference.")
     raw_keys = raw.get("api_keys", {})
     if not isinstance(raw_keys, dict):
         raise ValueError("Afsha user config api_keys must be an object.")
@@ -62,13 +68,19 @@ def load_user_config() -> dict[str, Any]:
             if len(token) > _MAX_KEY_LENGTH or re.search(r"[\x00-\x1f\x7f]", token):
                 raise ValueError("An API key in Afsha user config is invalid.")
             api_keys[name] = token
-    return {"provider": provider, "model": model, "api_keys": api_keys}
+    return {
+        "provider": provider,
+        "model": model,
+        "api_keys": api_keys,
+        "voice": voice,
+    }
 
 
 def save_user_config(
     provider: str,
     model: str | None,
     api_keys: Mapping[str, str] | None = None,
+    voice: str | None = None,
 ) -> Path:
     """Atomically save preferences and keys with owner-only permissions."""
     if provider not in _PROVIDERS:
@@ -76,6 +88,12 @@ def save_user_config(
     if model is not None and (not model.strip() or len(model) > _MAX_MODEL_LENGTH):
         raise ValueError("Model preference must be empty or at most 200 characters.")
     config = load_user_config()
+    preferred_voice = voice if voice is not None else config.get("voice")
+    if preferred_voice is not None and (
+        not isinstance(preferred_voice, str)
+        or not _VOICE_PATTERN.fullmatch(preferred_voice)
+    ):
+        raise ValueError("Voice preference must use a supported preset name.")
     merged_keys = dict(config["api_keys"])
     for name, value in (api_keys or {}).items():
         if name not in _PROVIDERS:
@@ -91,6 +109,7 @@ def save_user_config(
         "provider": provider,
         "model": model.strip() if model else None,
         "api_keys": merged_keys,
+        "voice": preferred_voice,
     }
 
     path = user_config_path()
