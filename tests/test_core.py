@@ -5,9 +5,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from typer.testing import CliRunner
 
+import cli
 from core.engine import AgentEngine
-from core.llm_gateway import LLMGateway, ModelRouter
+from core.llm_gateway import GatewayError, LLMGateway, ModelRouter
 from core.skill_registry import SkillRegistry
 from skills.base_tools import read_file, run_shell, write_file
 
@@ -26,6 +28,144 @@ def test_gateway_uses_selected_provider_models() -> None:
     assert gateway.provider == "github"
     assert gateway.select_model("What is 2 + 2?") == "gpt-4o-mini"
     assert gateway.select_model("Debug this Python function") == "gpt-4o"
+
+
+def test_github_gateway_prefers_models_token_and_has_legacy_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_MODELS_TOKEN", "models-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "classic-token")
+    gateway = LLMGateway(provider="github", client=object())
+
+    assert gateway.api_key == "models-token"
+    assert gateway.base_url == "https://models.github.ai/inference"
+    assert gateway._fallback_urls == ("https://models.inference.ai.azure.com",)
+
+
+def test_gateway_error_includes_endpoint_and_underlying_cause() -> None:
+    class FailingClient:
+        class chat:
+            class completions:
+                @staticmethod
+                async def create(**kwargs):
+                    raise ConnectionError("DNS lookup failed")
+
+    gateway = LLMGateway(provider="gemini", client=FailingClient())
+
+    with pytest.raises(GatewayError) as error:
+        asyncio.run(gateway.complete([{"role": "user", "content": "hello"}]))
+
+    assert "generativelanguage.googleapis.com" in str(error.value)
+    assert "DNS lookup failed" in str(error.value)
+
+
+def test_gateway_error_includes_http_status_url_and_body() -> None:
+    request = SimpleNamespace(url="https://api.example.test/v1/chat/completions")
+    response = SimpleNamespace(
+        status_code=403,
+        text='{"error":"token lacks model inference permission"}',
+        request=request,
+    )
+
+    http_failure = type(
+        "HttpFailure",
+        (Exception,),
+        {"status_code": 403, "request": request, "response": response},
+    )
+
+    class FailingClient:
+        class chat:
+            class completions:
+                @staticmethod
+                async def create(**kwargs):
+                    raise http_failure("Forbidden")
+
+    gateway = LLMGateway(provider="gemini", client=FailingClient())
+
+    with pytest.raises(GatewayError) as error:
+        asyncio.run(gateway.complete([{"role": "user", "content": "hello"}]))
+
+    assert "HTTP 403" in str(error.value)
+    assert str(request.url) in str(error.value)
+    assert "token lacks model inference permission" in str(error.value)
+
+
+def test_engine_preserves_detailed_gateway_error() -> None:
+    class FailingGateway:
+        async def complete(self, messages, tools=None):
+            raise GatewayError(
+                "github",
+                [
+                    (
+                        "https://models.github.ai/inference",
+                        ConnectionError("token lacks model inference permission"),
+                    )
+                ],
+            )
+
+    with pytest.raises(RuntimeError, match="models.github.ai") as error:
+        asyncio.run(AgentEngine(FailingGateway(), skills=SkillRegistry()).run("hello"))
+
+    assert "token lacks model inference permission" in str(error.value)
+
+
+def test_github_gateway_fails_over_to_legacy_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first_url = "https://models.github.ai/inference"
+    fallback_url = "https://models.inference.ai.azure.com"
+
+    not_found = type(
+        "NotFound",
+        (Exception,),
+        {
+            "status_code": 404,
+            "request": SimpleNamespace(url=f"{first_url}/chat/completions"),
+        },
+    )
+
+    class FakeClient:
+        def __init__(self, fails: bool) -> None:
+            self.fails = fails
+
+            class Completions:
+                async def create(inner_self, **kwargs):
+                    if self.fails:
+                        raise not_found("endpoint not found")
+                    return "completion"
+
+            self.chat = SimpleNamespace(completions=Completions())
+
+    gateway = LLMGateway(provider="github", api_key="test-token")
+    primary = FakeClient(fails=True)
+    fallback = FakeClient(fails=False)
+    gateway.client = primary
+    monkeypatch.setattr(gateway, "_new_client", lambda endpoint: fallback)
+
+    result = asyncio.run(gateway.complete([{"role": "user", "content": "hello"}]))
+
+    assert result == "completion"
+    assert gateway.base_url == fallback_url
+
+
+def test_doctor_command_reports_provider_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def diagnostics():
+        return [
+            {
+                "provider": "github",
+                "key_env": "GITHUB_MODELS_TOKEN, GITHUB_TOKEN",
+                "credential_available": False,
+                "endpoint": "https://models.github.ai/inference: HTTP 401",
+                "endpoint_status": "reachable",
+            }
+        ]
+
+    monkeypatch.setattr(cli, "diagnose_providers", diagnostics)
+    result = CliRunner().invoke(cli.app, ["doctor"])
+
+    assert result.exit_code == 0
+    assert "GITHUB_MODELS_TOKEN, GITHUB_TOKEN: missing" in result.output
+    assert "HTTP 401" in result.output
 
 
 def test_skill_schema_uses_annotations_and_docstring() -> None:

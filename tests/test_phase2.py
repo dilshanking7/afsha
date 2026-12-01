@@ -7,11 +7,13 @@ import subprocess
 import sys
 
 import pytest
+import httpx
 
 from core.memory import MemoryStore
-from core.skill_registry import SkillRegistry
+from core.skill_registry import SkillRegistry, load_skills, registry
 from skills.git_pro import _require_write_authorization, git_rollback, git_smart_commit
-from skills.mcp_bridge import MCPBridge, _validate_mcp_url
+from skills.mcp_bridge import MCPBridge, _HTTPTransport, _validate_mcp_url
+from skills import web_research
 from skills.web_research import _extract_text, _validate_public_url
 
 
@@ -28,6 +30,20 @@ def test_memory_persists_and_filters_records(tmp_path: Path) -> None:
     assert len(recalled) == 1
     assert recalled[0]["content"] == "The API uses a modular gateway."
     assert recalled[0]["category"] == "architecture"
+
+
+def test_phase_two_skills_are_discovered() -> None:
+    load_skills()
+
+    assert {
+        "save_memory",
+        "recall_memory",
+        "web_search",
+        "fetch_webpage",
+        "git_status_diff",
+        "git_smart_commit",
+        "git_rollback",
+    }.issubset(registry.names())
 
 
 def test_memory_rejects_empty_content_and_unbounded_limits(tmp_path: Path) -> None:
@@ -54,6 +70,29 @@ def test_page_extraction_removes_script_and_collapses_layout() -> None:
 
     assert text == "Title\nHello world"
     assert "secret" not in text
+
+
+def test_web_search_normalizes_free_search_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeDDGS:
+        def __init__(self, timeout: float) -> None:
+            assert timeout > 0
+
+        def text(self, query: str, max_results: int) -> list[dict[str, str]]:
+            assert query == "latest docs"
+            assert max_results == 2
+            return [{"title": "Docs", "href": "https://example.test", "body": "Snippet"}]
+
+    monkeypatch.setattr(web_research, "DDGS", FakeDDGS)
+
+    assert web_research.web_search(" latest docs ", 2) == [
+        {
+            "title": "Docs",
+            "url": "https://example.test",
+            "snippet": "Snippet",
+        }
+    ]
 
 
 def test_git_mutations_require_explicit_opt_in(
@@ -91,6 +130,38 @@ def test_mcp_server_requires_explicit_trust(tmp_path: Path) -> None:
 
     with pytest.raises(PermissionError, match="marked trusted"):
         asyncio.run(bridge.load_config())
+
+
+def test_mcp_http_stream_response_is_parsed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        return httpx.Response(
+            200,
+            headers={
+                "content-type": "text/event-stream",
+                "mcp-session-id": "session-1",
+            },
+            text='event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n\n',
+        )
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "skills.mcp_bridge.httpx.AsyncClient",
+        lambda **kwargs: original_client(
+            transport=httpx.MockTransport(handler),
+            **kwargs,
+        ),
+    )
+    transport = _HTTPTransport("https://mcp.example.test/mcp", {})
+
+    async def verify() -> None:
+        assert await transport.request("tools/list") == {"tools": []}
+        assert transport.session_id == "session-1"
+        await transport.close()
+
+    asyncio.run(verify())
 
 
 def test_mcp_stdio_tool_is_loaded_only_from_allowlist(

@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.prompt import Prompt
 
 from core.engine import AgentEngine
-from core.llm_gateway import LLMGateway, ModelRouter, PROVIDERS
+from core.llm_gateway import LLMGateway, ModelRouter, PROVIDERS, diagnose_providers
 from core.memory import recall_memory
 from core.skill_registry import load_skills, registry
 from skills.mcp_bridge import MCPBridge
@@ -75,7 +75,8 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                     "[cyan]/auto[/cyan] restore routing; "
                     "[cyan]/skills[/cyan] list tools; "
                     "[cyan]/memory [QUERY][/cyan] recall memories; "
-                    "[cyan]/mcp load[/cyan] load trusted MCP tools."
+                    "[cyan]/mcp load[/cyan] load trusted MCP tools; "
+                    "[cyan]/doctor[/cyan] check provider connectivity."
                 )
                 continue
             if lowered == "/skills":
@@ -84,6 +85,9 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
             if lowered.startswith("/memory"):
                 query = command.partition(" ")[2].strip()
                 _print_memories(query)
+                continue
+            if lowered == "/doctor":
+                await _print_doctor()
                 continue
             if lowered == "/mcp load":
                 try:
@@ -158,6 +162,19 @@ def _print_memories(query: str = "") -> None:
         )
 
 
+async def _print_doctor() -> None:
+    for item in await diagnose_providers():
+        key_status = (
+            "not required"
+            if item["key_env"] is None
+            else "available" if item["credential_available"] else "missing"
+        )
+        console.print(
+            f"[cyan]{item['provider']}[/cyan] {item['key_env'] or 'credential'}: "
+            f"{key_status} · {item['endpoint']} · {item['endpoint_status']}"
+        )
+
+
 @app.command("models")
 def show_models() -> None:
     """Show the router's fast and complex-task model choices."""
@@ -181,6 +198,12 @@ def show_providers() -> None:
 def show_memory(query: str = typer.Option("", "--query", "-q", help="Filter saved memories.")) -> None:
     """List persistent project memories."""
     _print_memories(query)
+
+
+@app.command("doctor")
+def doctor() -> None:
+    """Check provider credentials and endpoint reachability."""
+    asyncio.run(_print_doctor())
 
 
 @app.command("mcp")

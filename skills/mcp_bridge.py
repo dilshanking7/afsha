@@ -102,7 +102,8 @@ class _HTTPTransport:
         headers = dict(self.headers)
         if self.session_id:
             headers["Mcp-Session-Id"] = self.session_id
-        response = await self.client.post(
+        async with self.client.stream(
+            "POST",
             self.url,
             headers=headers,
             json={
@@ -111,33 +112,23 @@ class _HTTPTransport:
                 "method": method,
                 "params": params or {},
             },
-        )
-        if response.status_code not in {200, 202}:
-            detail = response.text[:1000]
-            raise RuntimeError(
-                f"MCP HTTP {response.status_code} at {self.url}: {detail}"
-            )
-        self.session_id = response.headers.get("mcp-session-id", self.session_id)
-        if not response.content:
-            return None
-        if "text/event-stream" in response.headers.get("content-type", "").lower():
-            payloads = [
-                line.removeprefix("data:").strip()
-                for line in response.text.splitlines()
-                if line.startswith("data:")
-            ]
-            messages = [json.loads(payload) for payload in payloads if payload]
-            message = next(
-                (item for item in messages if item.get("id") == request_id),
-                None,
-            )
-        else:
-            message = response.json()
-        if message is None:
-            return None
-        if "error" in message:
-            raise RuntimeError(f"MCP {method} failed: {message['error']}")
-        return message.get("result")
+        ) as response:
+            if response.status_code not in {200, 202}:
+                body = await _read_http_body(response)
+                raise RuntimeError(
+                    f"MCP HTTP {response.status_code} at {self.url}: {body[:1000]}"
+                )
+            self.session_id = response.headers.get("mcp-session-id", self.session_id)
+            content_type = response.headers.get("content-type", "").lower()
+            if "text/event-stream" in content_type:
+                async for message in _event_messages(response):
+                    if message.get("id") == request_id:
+                        return _jsonrpc_result(message, method)
+                return None
+            body = await _read_http_body(response)
+            if not body:
+                return None
+            return _jsonrpc_result(json.loads(body), method)
 
     async def notify(self, method: str) -> None:
         headers = dict(self.headers)
@@ -156,6 +147,41 @@ class _HTTPTransport:
 
     async def close(self) -> None:
         await self.client.aclose()
+
+
+async def _read_http_body(response: httpx.Response) -> str:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > MAX_MCP_LINE_BYTES:
+            raise RuntimeError("MCP HTTP response exceeded the size limit.")
+        chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+async def _event_messages(response: httpx.Response):
+    payload: list[str] = []
+    async for line in response.aiter_lines():
+        if len(line) > MAX_MCP_LINE_BYTES:
+            raise RuntimeError("MCP event exceeded the size limit.")
+        if line.startswith("data:"):
+            payload.append(line[5:].lstrip())
+        elif not line and payload:
+            message = json.loads("\n".join(payload))
+            if isinstance(message, dict):
+                yield message
+            payload.clear()
+    if payload:
+        message = json.loads("\n".join(payload))
+        if isinstance(message, dict):
+            yield message
+
+
+def _jsonrpc_result(message: dict[str, Any], method: str) -> Any:
+    if "error" in message:
+        raise RuntimeError(f"MCP {method} failed: {message['error']}")
+    return message.get("result")
 
 
 class MCPBridge:

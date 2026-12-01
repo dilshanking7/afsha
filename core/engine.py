@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from core.llm_gateway import LLMGateway
+from core.llm_gateway import GatewayError, LLMGateway
 from core.skill_registry import SkillRegistry, load_skills, registry, tool_result_text
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are Afsha, a helpful software-development assistant. Use available tools when "
-    "they are useful. If a tool reports an error, inspect it and try a corrected call."
+    "they are useful. Consult recall_memory for relevant project history and preferences; "
+    "save durable new facts with save_memory. If a tool reports an error, inspect it and "
+    "try a corrected call."
 )
 
 
@@ -45,7 +47,13 @@ class AgentEngine:
         recovery_rounds = 0
 
         for _ in range(self.max_turns):
-            response = await self.gateway.complete(messages, tools=self.skills.tool_schemas())
+            try:
+                response = await self.gateway.complete(
+                    messages,
+                    tools=self.skills.tool_schemas(),
+                )
+            except GatewayError as error:
+                raise RuntimeError(f"LLM provider request failed: {error}") from error
             message = response.choices[0].message
             assistant_message = message.model_dump(exclude_none=True)
             messages.append(assistant_message)
