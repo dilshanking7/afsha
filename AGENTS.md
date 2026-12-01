@@ -17,8 +17,21 @@ testable, and explicit about their capabilities.
   skill a concise summary and document parameters in its docstring.
 - `core/engine.py` owns the async agent loop and tool-error recovery. Keep
   tools independent of model-specific response objects.
+- `core/memory.py` owns project-local persistent facts. Keep records
+  workspace-scoped, bounded, and out of version control.
 - `skills/` contains plugins. Each skill should have a narrow responsibility,
   type hints, and a useful docstring; never hide import or execution failures.
+- Web research must use bounded requests and reject private-network targets and
+  unsafe redirects.
+- Git mutations require explicit confirmation and must preserve recoverable
+  history; inspect status and diffs before writing.
+- MCP server configuration is untrusted until explicitly enabled and marked
+  trusted. Allowlist individual tools, never invoke commands through a shell,
+  and keep credentials in environment variables rather than JSON.
+- Put MCP settings in ignored `mcp_servers.json`, then load them with `/mcp load`
+  or `python cli.py mcp`. Each server entry must include `enabled`, `trusted`,
+  and a non-empty `allowed_tools` list. Use `env_from` for stdio secrets and
+  `headers_env` for HTTPS transport credentials.
 - `cli.py` is an interface layer. Keep business logic in `core/` and tools in
   `skills/`.
 

@@ -1,0 +1,186 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from core.memory import MemoryStore
+from core.skill_registry import SkillRegistry
+from skills.git_pro import _require_write_authorization, git_rollback, git_smart_commit
+from skills.mcp_bridge import MCPBridge, _validate_mcp_url
+from skills.web_research import _extract_text, _validate_public_url
+
+
+def test_memory_persists_and_filters_records(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "memory.sqlite3")
+    store.save("The API uses a modular gateway.", "architecture")
+    store.save("Prefer short answers.", "preference")
+
+    recalled = MemoryStore(tmp_path / "memory.sqlite3").recall(
+        query="modular",
+        category="architecture",
+    )
+
+    assert len(recalled) == 1
+    assert recalled[0]["content"] == "The API uses a modular gateway."
+    assert recalled[0]["category"] == "architecture"
+
+
+def test_memory_rejects_empty_content_and_unbounded_limits(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "memory.sqlite3")
+
+    with pytest.raises(ValueError, match="cannot be empty"):
+        store.save(" ")
+    with pytest.raises(ValueError, match="between 1 and 50"):
+        store.recall(limit=100)
+
+
+def test_web_url_validation_blocks_local_network() -> None:
+    for validator in (_validate_public_url, _validate_mcp_url):
+        with pytest.raises(ValueError, match="public|private|HTTPS|http"):
+            validator("http://127.0.0.1:8000/admin")
+
+
+def test_page_extraction_removes_script_and_collapses_layout() -> None:
+    text = _extract_text(
+        "<html><body><h1>Title</h1><p>Hello <b>world</b></p>"
+        "<script>secret()</script></body></html>",
+        "text/html",
+    )
+
+    assert text == "Title\nHello world"
+    assert "secret" not in text
+
+
+def test_git_mutations_require_explicit_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AFSHA_ALLOW_GIT_WRITE", raising=False)
+
+    with pytest.raises(PermissionError, match="AFSHA_ALLOW_GIT_WRITE"):
+        _require_write_authorization(confirmed=True)
+
+    monkeypatch.setenv("AFSHA_ALLOW_GIT_WRITE", "1")
+    with pytest.raises(PermissionError, match="confirm=true"):
+        _require_write_authorization(confirmed=False)
+
+
+def test_mcp_server_requires_explicit_trust(tmp_path: Path) -> None:
+    config_path = tmp_path / "mcp_servers.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "untrusted": {
+                        "enabled": True,
+                        "trusted": False,
+                        "transport": "stdio",
+                        "command": "does-not-run",
+                        "allowed_tools": ["example"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    bridge = MCPBridge(SkillRegistry(), config_path)
+
+    with pytest.raises(PermissionError, match="marked trusted"):
+        asyncio.run(bridge.load_config())
+
+
+def test_mcp_stdio_tool_is_loaded_only_from_allowlist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server_file = tmp_path / "server.py"
+    server_file.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    message = json.loads(line)\n"
+        "    method = message['method']\n"
+        "    if method == 'notifications/initialized':\n"
+        "        continue\n"
+        "    if method == 'initialize':\n"
+        "        result = {'protocolVersion': '2025-03-26', 'capabilities': {}, 'serverInfo': {'name': 'test', 'version': '1'}}\n"
+        "    elif method == 'tools/list':\n"
+        "        result = {'tools': [{'name': 'echo', 'description': 'Echo text', 'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}}, 'required': ['text']}}]}\n"
+        "    elif method == 'tools/call':\n"
+        "        result = {'content': [{'type': 'text', 'text': message['params']['arguments']['text']}]}\n"
+        "    else:\n"
+        "        result = {}\n"
+        "    print(json.dumps({'jsonrpc': '2.0', 'id': message['id'], 'result': result}), flush=True)\n",
+        encoding="utf-8",
+    )
+    config_path = tmp_path / "mcp_servers.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "demo": {
+                        "enabled": True,
+                        "trusted": True,
+                        "transport": "stdio",
+                        "command": sys.executable,
+                        "args": [str(server_file)],
+                        "cwd": str(tmp_path),
+                        "allowed_tools": ["echo"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    skills = SkillRegistry()
+    bridge = MCPBridge(skills, config_path)
+
+    async def verify() -> None:
+        assert await bridge.load_config() == ["mcp_demo_echo"]
+        result = await skills.execute("mcp_demo_echo", {"text": "hello"})
+        assert result["content"][0]["text"] == "hello"
+        await bridge.close()
+
+    asyncio.run(verify())
+    assert "mcp_demo_echo" not in skills
+
+
+def test_git_commit_and_rollback_preserve_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Afsha Test"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "afsha@example.invalid"],
+        cwd=tmp_path,
+        check=True,
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AFSHA_ALLOW_GIT_WRITE", "1")
+    (tmp_path / "note.txt").write_text("first\n", encoding="utf-8")
+
+    first_commit = git_smart_commit(
+        "Add note",
+        branch_name="phase2-test",
+        paths=["note.txt"],
+        confirm=True,
+    )
+    (tmp_path / "note.txt").write_text("second\n", encoding="utf-8")
+    subprocess.run(["git", "add", "note.txt"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "Update note"], cwd=tmp_path, check=True)
+    second_commit = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    assert first_commit
+    assert git_rollback(second_commit, confirm=True).startswith("Created revert")
+    assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "first\n"

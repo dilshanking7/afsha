@@ -1,6 +1,8 @@
 .env
 .env.*
 !.env.example
+.afsha_memory/
+mcp_servers.json
 __pycache__/
 *.py[cod]
 venv/

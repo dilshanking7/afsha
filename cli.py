@@ -11,7 +11,9 @@ from rich.prompt import Prompt
 
 from core.engine import AgentEngine
 from core.llm_gateway import LLMGateway, ModelRouter, PROVIDERS
+from core.memory import recall_memory
 from core.skill_registry import load_skills, registry
+from skills.mcp_bridge import MCPBridge
 
 app = typer.Typer(help="Afsha — modular AI agent.", no_args_is_help=False)
 console = Console()
@@ -48,59 +50,85 @@ def main(
         f"[bold cyan]Afsha[/bold cyan] — {agent.gateway.provider} "
         f"({agent.gateway.select_model('')}); type [bold]help[/bold] or [bold]exit[/bold]."
     )
-    while True:
-        prompt = Prompt.ask("[green]You[/green]")
-        command = prompt.strip()
-        lowered = command.lower()
-        if lowered in {"exit", "quit"}:
-            break
-        if lowered == "help":
-            console.print(
-                "[cyan]/provider NAME[/cyan] switch provider; "
-                "[cyan]/model NAME[/cyan] select a model; "
-                "[cyan]/auto[/cyan] restore routing; "
-                "[cyan]/skills[/cyan] list tools."
-            )
-            continue
-        if lowered == "/skills":
-            _print_skills()
-            continue
-        if lowered == "/auto":
-            agent.gateway.model = None
-            console.print(
-                f"Automatic routing enabled for [cyan]{agent.gateway.provider}[/cyan]."
-            )
-            continue
-        if lowered.startswith("/model "):
-            agent.gateway.model = command.partition(" ")[2].strip() or None
-            console.print(
-                "Automatic routing enabled."
-                if agent.gateway.model is None
-                else f"Model set to [cyan]{agent.gateway.model}[/cyan]."
-            )
-            continue
-        if lowered.startswith("/provider"):
-            requested = command.partition(" ")[2].strip().lower()
-            if not requested:
-                requested = Prompt.ask(
-                    "Provider", choices=list(PROVIDERS), default=agent.gateway.provider
-                )
-            try:
-                agent = _engine(provider=requested)
-            except (RuntimeError, ValueError) as error:
-                console.print(f"[red]{error}[/red]")
-                continue
-            console.print(
-                f"Switched to [cyan]{agent.gateway.provider}[/cyan] "
-                f"({agent.gateway.select_model('')})."
-            )
-            continue
+    asyncio.run(_interactive(agent))
+
+
+async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
+    bridge = MCPBridge()
+    if load_mcp:
         try:
-            response = asyncio.run(agent.run(prompt))
+            loaded = await bridge.load_config()
+            console.print(f"Loaded MCP tools: {', '.join(loaded) if loaded else 'none'}")
+        except Exception as error:
+            console.print(f"[red]MCP load error: {error}[/red]")
+    while True:
+        try:
+            prompt = Prompt.ask("[green]You[/green]")
+            command = prompt.strip()
+            lowered = command.lower()
+            if lowered in {"exit", "quit"}:
+                break
+            if lowered == "help":
+                console.print(
+                    "[cyan]/provider NAME[/cyan] switch provider; "
+                    "[cyan]/model NAME[/cyan] select a model; "
+                    "[cyan]/auto[/cyan] restore routing; "
+                    "[cyan]/skills[/cyan] list tools; "
+                    "[cyan]/memory [QUERY][/cyan] recall memories; "
+                    "[cyan]/mcp load[/cyan] load trusted MCP tools."
+                )
+                continue
+            if lowered == "/skills":
+                _print_skills()
+                continue
+            if lowered.startswith("/memory"):
+                query = command.partition(" ")[2].strip()
+                _print_memories(query)
+                continue
+            if lowered == "/mcp load":
+                try:
+                    loaded = await bridge.load_config()
+                    console.print(
+                        f"Loaded MCP tools: {', '.join(loaded) if loaded else 'none'}"
+                    )
+                except Exception as error:
+                    console.print(f"[red]MCP load error: {error}[/red]")
+                continue
+            if lowered == "/auto":
+                agent.gateway.model = None
+                console.print(
+                    f"Automatic routing enabled for [cyan]{agent.gateway.provider}[/cyan]."
+                )
+                continue
+            if lowered.startswith("/model "):
+                agent.gateway.model = command.partition(" ")[2].strip() or None
+                console.print(
+                    "Automatic routing enabled."
+                    if agent.gateway.model is None
+                    else f"Model set to [cyan]{agent.gateway.model}[/cyan]."
+                )
+                continue
+            if lowered.startswith("/provider"):
+                requested = command.partition(" ")[2].strip().lower()
+                if not requested:
+                    requested = Prompt.ask(
+                        "Provider", choices=list(PROVIDERS), default=agent.gateway.provider
+                    )
+                try:
+                    agent = _engine(provider=requested)
+                except (RuntimeError, ValueError) as error:
+                    console.print(f"[red]{error}[/red]")
+                    continue
+                console.print(
+                    f"Switched to [cyan]{agent.gateway.provider}[/cyan] "
+                    f"({agent.gateway.select_model('')})."
+                )
+                continue
+            response = await agent.run(prompt)
+            console.print(f"[bold magenta]Afsha[/bold magenta] {response}")
         except Exception as error:
             console.print(f"[red]Afsha error: {error}[/red]")
-            continue
-        console.print(f"[bold magenta]Afsha[/bold magenta] {response}")
+    await bridge.close()
 
 
 @app.command("skills")
@@ -116,6 +144,18 @@ def _print_skills() -> None:
         return
     for skill in registry:
         console.print(f"[cyan]{skill.name}[/cyan] — {skill.description}")
+
+
+def _print_memories(query: str = "") -> None:
+    memories = recall_memory(query=query, limit=20)
+    if not memories:
+        console.print("No matching memories.")
+        return
+    for memory in memories:
+        console.print(
+            f"[cyan]#{memory['id']} · {memory['category']}[/cyan] "
+            f"{memory['content']} [dim]{memory['created_at']}[/dim]"
+        )
 
 
 @app.command("models")
@@ -135,6 +175,27 @@ def show_providers() -> None:
     for name, config in PROVIDERS.items():
         credential = config.key_env or "none (local)"
         console.print(f"[cyan]{name}[/cyan] — {credential}")
+
+
+@app.command("memory")
+def show_memory(query: str = typer.Option("", "--query", "-q", help="Filter saved memories.")) -> None:
+    """List persistent project memories."""
+    _print_memories(query)
+
+
+@app.command("mcp")
+def mcp_session() -> None:
+    """Start an interactive session and load explicitly trusted MCP servers."""
+    try:
+        agent = _engine()
+    except (RuntimeError, ValueError) as error:
+        console.print(f"[red]{error}[/red]")
+        raise typer.Exit(1) from error
+    console.print(
+        f"[bold cyan]Afsha[/bold cyan] — {agent.gateway.provider}; "
+        "MCP servers are loaded only if enabled and trusted in mcp_servers.json."
+    )
+    asyncio.run(_interactive(agent, load_mcp=True))
 
 
 def main_entry() -> None:

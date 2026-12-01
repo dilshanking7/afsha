@@ -148,6 +148,36 @@ class SkillRegistry:
         )
         return function
 
+    def register_external(
+        self,
+        name: str,
+        description: str,
+        parameters: dict[str, Any],
+        function: Callable[..., Any],
+    ) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            raise ValueError(f"Invalid external skill name: {name!r}")
+        if not isinstance(parameters, dict) or parameters.get("type") != "object":
+            raise TypeError("External skill parameters must be a JSON Schema object.")
+        properties = parameters.get("properties", {})
+        required = parameters.get("required", [])
+        if not isinstance(properties, dict) or not isinstance(required, list):
+            raise TypeError("External skill schema has invalid properties or required fields.")
+        if any(not isinstance(item, str) or item not in properties for item in required):
+            raise ValueError("External skill schema has invalid required fields.")
+        json.dumps(parameters)
+        if name in self._skills:
+            raise ValueError(f"A skill named {name!r} is already registered.")
+        self._skills[name] = Skill(
+            name=name,
+            description=description or name.replace("_", " "),
+            function=function,
+            parameters=parameters,
+        )
+
+    def unregister(self, name: str) -> None:
+        self._skills.pop(name, None)
+
     def get(self, name: str) -> Skill:
         try:
             return self._skills[name]
