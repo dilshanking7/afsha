@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from openai import AsyncOpenAI
+
+
+@dataclass(frozen=True)
+class CompletionResponse:
+    """Normalized assistant completion plus the provider's original payload."""
+
+    content: str | None
+    tool_calls: list[dict[str, Any]]
+    raw: Any
 
 
 @dataclass(frozen=True)
@@ -27,8 +37,8 @@ PROVIDERS: dict[str, Provider] = {
     "github": Provider(
         "https://models.github.ai/inference",
         "GITHUB_MODELS_TOKEN",
-        "gpt-4o-mini",
-        "gpt-4o",
+        "openai/gpt-4o-mini",
+        "openai/gpt-4o",
         fallback_base_urls=("https://models.inference.ai.azure.com",),
         key_envs=("GITHUB_MODELS_TOKEN", "GITHUB_TOKEN"),
     ),
@@ -136,6 +146,8 @@ class LLMGateway:
             else ()
         )
         self._injected_client = client is not None
+        self._last_http_response: dict[str, Any] | None = None
+        self._debug_callback: Callable[[str], None] | None = None
         self.client = client or self._new_client(self.base_url)
         self.model = model or os.getenv("AFSHA_MODEL")
         self.router = router or ModelRouter()
@@ -170,6 +182,55 @@ class LLMGateway:
             api_key=self.api_key or "ollama",
             base_url=endpoint,
             default_headers=self._headers() if self.provider == "openrouter" else None,
+            http_client=httpx.AsyncClient(
+                event_hooks={"response": [self._capture_http_response]}
+            ),
+        )
+
+    async def _capture_http_response(self, response: httpx.Response) -> None:
+        await response.aread()
+        self._last_http_response = {
+            "status_code": response.status_code,
+            "url": str(response.url),
+            "body": response.text,
+        }
+
+    def set_debug_callback(self, callback: Callable[[str], None] | None) -> None:
+        """Enable or disable request diagnostics without changing API responses."""
+        self._debug_callback = callback
+
+    def _emit_debug(
+        self,
+        endpoint: str,
+        model: str,
+        response: CompletionResponse | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        if self._debug_callback is None:
+            return
+        raw_response: Any = self._last_http_response
+        if raw_response is None and response is not None:
+            raw_response = _json_compatible(response.raw)
+        if raw_response is None and error is not None:
+            raw_response = str(error)
+        if isinstance(raw_response, Mapping) and "body" in raw_response:
+            rendered = (
+                f"HTTP {raw_response['status_code']} {raw_response['url']}\n"
+                f"{raw_response['body']}"
+            )
+        elif raw_response is not None:
+            rendered = json.dumps(
+                raw_response,
+                ensure_ascii=False,
+                indent=2,
+                default=str,
+            )
+        else:
+            rendered = "<no HTTP response captured>"
+        self._debug_callback(
+            f"API endpoint: {endpoint}\n"
+            f"Model: {model}\n"
+            f"Raw HTTP response:\n{rendered}"
         )
 
     def select_model(self, prompt: str) -> str:
@@ -181,15 +242,16 @@ class LLMGateway:
         messages: Sequence[Mapping[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         model: str | None = None,
-    ) -> Any:
-        """Request a chat completion and surface actionable provider diagnostics."""
+    ) -> CompletionResponse:
+        """Request a completion and normalize its assistant message."""
         prompt = "\n".join(
             str(message.get("content", ""))
             for message in reversed(messages)
             if message.get("role") == "user"
         )
+        selected_model = model or self.select_model(prompt)
         request: dict[str, Any] = {
-            "model": model or self.select_model(prompt),
+            "model": selected_model,
             "messages": list(messages),
         }
         if tools:
@@ -203,20 +265,147 @@ class LLMGateway:
             )
         failures: list[tuple[str, Exception]] = []
         for index, (endpoint, client) in enumerate(attempts):
+            request["model"] = _model_for_endpoint(selected_model, endpoint)
+            self._last_http_response = None
             try:
-                result = await client.chat.completions.create(**request)
+                raw_result = await client.chat.completions.create(**request)
+                result = normalize_completion_response(raw_result)
                 if index:
                     self.base_url = endpoint
                     self.client = client
                     self._fallback_urls = tuple(
                         url for url, _ in attempts[index + 1 :]
                     )
+                self._emit_debug(endpoint, request["model"], response=result)
                 return result
             except Exception as error:
+                self._emit_debug(endpoint, request["model"], error=error)
                 failures.append((endpoint, error))
                 if index + 1 >= len(attempts) or not _should_fail_over(error):
                     break
         raise GatewayError(self.provider, failures) from failures[-1][1]
+
+
+def _as_mapping(value: Any, label: str) -> dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except json.JSONDecodeError as error:
+            if value.lstrip().startswith(("{", "[")):
+                raise ValueError(f"{label} contains malformed JSON: {error}") from error
+            return {"content": value}
+        if isinstance(decoded, str):
+            return {"content": decoded}
+        if not isinstance(decoded, Mapping):
+            raise TypeError(f"{label} JSON must contain an object.")
+        return dict(decoded)
+    if isinstance(value, Mapping):
+        return dict(value)
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        try:
+            dumped = model_dump(exclude_none=True)
+        except TypeError:
+            dumped = model_dump()
+        if isinstance(dumped, Mapping):
+            return dict(dumped)
+    attributes = getattr(value, "__dict__", None)
+    if isinstance(attributes, Mapping):
+        return dict(attributes)
+    fields = (
+        "choices", "message", "role", "content", "tool_calls", "id", "type",
+        "function", "arguments",
+    )
+    extracted = {
+        field: getattr(value, field)
+        for field in fields
+        if hasattr(value, field)
+    }
+    if extracted:
+        return extracted
+    raise TypeError(f"{label} must be an SDK object, mapping, or JSON string.")
+
+
+def normalize_completion_response(response: Any) -> CompletionResponse:
+    """Extract assistant content and tool calls from SDK, mapping, or JSON payloads."""
+    if isinstance(response, CompletionResponse):
+        return response
+    payload = _as_mapping(response, "LLM completion response")
+    if "error" in payload and "choices" not in payload:
+        raise RuntimeError(f"LLM provider returned an error: {payload['error']}")
+    choices = payload.get("choices")
+    if choices is not None:
+        if (
+            not isinstance(choices, Sequence)
+            or isinstance(choices, (str, bytes))
+            or not choices
+        ):
+            raise ValueError("LLM completion response has no choices.")
+        choice = _as_mapping(choices[0], "LLM completion choice")
+        if "message" not in choice:
+            raise ValueError("LLM completion choice has no assistant message.")
+        message = _as_mapping(choice["message"], "LLM assistant message")
+    elif "message" in payload and not any(
+        key in payload for key in ("role", "content", "tool_calls")
+    ):
+        message = _as_mapping(payload["message"], "LLM assistant message")
+    else:
+        message = payload
+
+    content = message.get("content")
+    if content is not None and not isinstance(content, str):
+        raise TypeError("Assistant message content must be a string or None.")
+
+    raw_tool_calls = message.get("tool_calls") or []
+    if not isinstance(raw_tool_calls, Sequence) or isinstance(raw_tool_calls, (str, bytes)):
+        raise TypeError("Assistant tool_calls must be a list.")
+    tool_calls: list[dict[str, Any]] = []
+    for raw_call in raw_tool_calls:
+        tool_call = _as_mapping(raw_call, "Assistant tool call")
+        function = _as_mapping(tool_call.get("function"), "Assistant tool function")
+        call_id = tool_call.get("id")
+        name = function.get("name")
+        if not isinstance(call_id, str) or not call_id:
+            raise ValueError("Assistant tool call is missing its id.")
+        if not isinstance(name, str) or not name:
+            raise ValueError("Assistant tool function is missing its name.")
+        arguments = function.get("arguments", "{}")
+        if arguments is None:
+            arguments = "{}"
+        elif isinstance(arguments, Mapping):
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        elif not isinstance(arguments, str):
+            raise TypeError("Assistant tool arguments must be a JSON string or object.")
+        tool_calls.append(
+            {
+                **tool_call,
+                "id": call_id,
+                "function": {**function, "arguments": arguments},
+            }
+        )
+    return CompletionResponse(content=content, tool_calls=tool_calls, raw=response)
+
+
+def _json_compatible(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _json_compatible(item) for key, item in value.items()}
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return [_json_compatible(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        try:
+            return _json_compatible(model_dump(exclude_none=False))
+        except TypeError:
+            return _json_compatible(model_dump())
+    return str(value)
+
+
+def _model_for_endpoint(model: str, endpoint: str) -> str:
+    if endpoint.rstrip("/") == "https://models.inference.ai.azure.com":
+        return model.removeprefix("openai/")
+    return model
 
 
 def _status_code(error: Exception) -> int | None:

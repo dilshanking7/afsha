@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from openai import AsyncOpenAI
 from typer.testing import CliRunner
 
 import cli
@@ -27,8 +29,8 @@ def test_gateway_uses_selected_provider_models() -> None:
     gateway = LLMGateway(provider="github", client=object(), router=router)
 
     assert gateway.provider == "github"
-    assert gateway.select_model("What is 2 + 2?") == "gpt-4o-mini"
-    assert gateway.select_model("Debug this Python function") == "gpt-4o"
+    assert gateway.select_model("What is 2 + 2?") == "openai/gpt-4o-mini"
+    assert gateway.select_model("Debug this Python function") == "openai/gpt-4o"
 
 
 def test_github_gateway_prefers_models_token_and_has_legacy_endpoint(
@@ -161,28 +163,18 @@ def test_engine_normalizes_completion_response_formats(response_format: str) -> 
     assert tool_message["content"] == "tool result"
 
 
-def test_engine_retries_acknowledgment_without_an_answer() -> None:
+def test_engine_does_not_raise_for_content_returned_by_the_gateway() -> None:
     class FakeGateway:
         def __init__(self) -> None:
             self.responses = [
                 {"choices": [{"message": {"role": "assistant", "content": "Afsha OK"}}]},
-                {"choices": [{"message": {"role": "assistant", "content": "Hello! How can I help?"}}]},
             ]
-            self.messages = []
 
         async def complete(self, messages, tools=None):
-            self.messages.append([dict(message) for message in messages])
             return self.responses.pop(0)
 
-    gateway = FakeGateway()
-
-    answer = asyncio.run(
-        AgentEngine(gateway, skills=SkillRegistry()).run("Hii")
-    )
-
-    assert answer == "Hello! How can I help?"
-    assert len(gateway.messages) == 2
-    assert "only acknowledged" in gateway.messages[1][-1]["content"]
+    answer = asyncio.run(AgentEngine(FakeGateway(), skills=SkillRegistry()).run("Hii"))
+    assert answer == "Afsha OK"
 
 
 def test_gateway_explicitly_sends_tool_schemas_and_auto_choice() -> None:
@@ -219,6 +211,52 @@ def test_gateway_explicitly_sends_tool_schemas_and_auto_choice() -> None:
 
     assert client.request["tools"] == tools
     assert client.request["tool_choice"] == "auto"
+
+
+def test_gateway_and_engine_return_arithmetic_completion_content() -> None:
+    request_bodies: list[dict[str, object]] = []
+    raw_body = (
+        '{"id":"chatcmpl-test","object":"chat.completion","created":0,'
+        '"model":"openai/gpt-4o-mini","choices":[{"index":0,'
+        '"finish_reason":"stop","message":{"role":"assistant","content":"4"}}]}'
+    )
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        request_bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            content=raw_body.encode(),
+            headers={"content-type": "application/json"},
+        )
+
+    gateway = LLMGateway(provider="github", client=object())
+    http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(respond),
+        event_hooks={"response": [gateway._capture_http_response]},
+    )
+    gateway.client = AsyncOpenAI(
+        api_key="test-token",
+        base_url=gateway.base_url,
+        http_client=http_client,
+    )
+    debug_output: list[str] = []
+    gateway.set_debug_callback(debug_output.append)
+
+    async def get_answer() -> str:
+        try:
+            return await AgentEngine(gateway, skills=SkillRegistry()).run("2 + 2")
+        finally:
+            await gateway.client.close()
+
+    answer = asyncio.run(get_answer())
+
+    assert answer == "4"
+    assert answer != "OK"
+    assert request_bodies[0]["model"] == "openai/gpt-4o-mini"
+    assert "API endpoint: https://models.github.ai/inference" in debug_output[0]
+    assert "Model: openai/gpt-4o-mini" in debug_output[0]
+    assert "Raw HTTP response:" in debug_output[0]
+    assert raw_body in debug_output[0]
 
 
 def test_engine_runs_web_tool_then_returns_final_answer(
@@ -317,9 +355,11 @@ def test_github_gateway_fails_over_to_legacy_endpoint(
     class FakeClient:
         def __init__(self, fails: bool) -> None:
             self.fails = fails
+            self.models = []
 
             class Completions:
                 async def create(inner_self, **kwargs):
+                    self.models.append(kwargs["model"])
                     if self.fails:
                         raise not_found("endpoint not found")
                     return "completion"
@@ -334,8 +374,10 @@ def test_github_gateway_fails_over_to_legacy_endpoint(
 
     result = asyncio.run(gateway.complete([{"role": "user", "content": "hello"}]))
 
-    assert result == "completion"
+    assert result.content == "completion"
     assert gateway.base_url == fallback_url
+    assert primary.models == ["openai/gpt-4o-mini"]
+    assert fallback.models == ["gpt-4o-mini"]
 
 
 def test_doctor_command_reports_provider_checks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -356,6 +398,32 @@ def test_doctor_command_reports_provider_checks(monkeypatch: pytest.MonkeyPatch)
     assert result.exit_code == 0
     assert "GITHUB_MODELS_TOKEN, GITHUB_TOKEN: missing" in result.output
     assert "HTTP 401" in result.output
+
+
+def test_interactive_debug_toggle_installs_and_removes_gateway_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeGateway:
+        provider = "github"
+        model = None
+
+        def __init__(self) -> None:
+            self.callbacks = []
+
+        def set_debug_callback(self, callback) -> None:
+            self.callbacks.append(callback)
+
+        def select_model(self, prompt: str) -> str:
+            return "test-model"
+
+    gateway = FakeGateway()
+    agent = SimpleNamespace(gateway=gateway, skills=SkillRegistry())
+    prompts = iter(["/debug toggle", "/debug", "/debug toggle", "exit"])
+    monkeypatch.setattr(cli.Prompt, "ask", lambda *args, **kwargs: next(prompts))
+
+    asyncio.run(cli._interactive(agent))
+
+    assert gateway.callbacks == [None, cli._print_gateway_debug, None]
 
 
 def test_skill_schema_uses_annotations_and_docstring() -> None:

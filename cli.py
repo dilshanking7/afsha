@@ -56,6 +56,8 @@ def main(
 
 async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
     bridge = MCPBridge()
+    debug_enabled = False
+    agent.gateway.set_debug_callback(None)
     if load_mcp:
         try:
             loaded = await bridge.load_config()
@@ -78,6 +80,7 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                     "[cyan]/memory [QUERY][/cyan] recall memories; "
                     "[cyan]/mcp load[/cyan] load trusted MCP tools; "
                     "[cyan]/doctor[/cyan] check provider connectivity; "
+                    "[cyan]/debug on|off|toggle[/cyan] show gateway request diagnostics; "
                     "[cyan]/swarm TASK[/cyan] run architect/coder/reviewer."
                 )
                 continue
@@ -90,6 +93,27 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                 continue
             if lowered == "/doctor":
                 await _print_doctor()
+                continue
+            if lowered == "/debug":
+                console.print(
+                    "Gateway debug is "
+                    f"{'on' if debug_enabled else 'off'}; "
+                    "use /debug on, /debug off, or /debug toggle."
+                )
+                continue
+            if lowered.startswith("/debug "):
+                setting = lowered.partition(" ")[2].strip()
+                enabled = debug_enabled
+                if setting == "toggle":
+                    enabled = not enabled
+                elif setting in {"on", "off"}:
+                    enabled = setting == "on"
+                else:
+                    console.print("Usage: /debug on|off|toggle")
+                    continue
+                agent.gateway.set_debug_callback(_print_gateway_debug if enabled else None)
+                debug_enabled = enabled
+                console.print(f"Gateway debug {'enabled' if enabled else 'disabled'}.")
                 continue
             if lowered == "/mcp load":
                 try:
@@ -143,6 +167,9 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                 except (RuntimeError, ValueError) as error:
                     console.print(f"[red]{error}[/red]")
                     continue
+                agent.gateway.set_debug_callback(
+                    _print_gateway_debug if debug_enabled else None
+                )
                 console.print(
                     f"Switched to [cyan]{agent.gateway.provider}[/cyan] "
                     f"({agent.gateway.select_model('')})."
@@ -170,6 +197,10 @@ def _tool_progress(name: str, arguments: dict[str, object]) -> None:
     console.print(
         f"[cyan]⚙️ Calling tool: {name}({', '.join(preview)})[/cyan]"
     )
+
+
+def _print_gateway_debug(details: str) -> None:
+    console.print(details, markup=False)
 
 
 @app.command("skills")
