@@ -24,6 +24,88 @@ def test_model_router_separates_simple_and_coding_tasks() -> None:
     assert router.route("Implement a Python function and add a test") == "heavy"
 
 
+def test_current_provider_model_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AFSHA_FAST_MODEL", raising=False)
+    monkeypatch.delenv("AFSHA_HEAVY_MODEL", raising=False)
+    expected_models = {
+        "groq": ("openai/gpt-oss-20b", "llama-3.3-70b-versatile"),
+        "gemini": ("gemini-2.5-flash", "gemini-2.5-flash"),
+        "openrouter": (
+            "meta-llama/llama-3.3-70b-instruct:free",
+            "meta-llama/llama-3.3-70b-instruct:free",
+        ),
+    }
+
+    for provider, expected in expected_models.items():
+        router = ModelRouter()
+        router.configure(provider)
+        assert (router.fast_model, router.heavy_model) == expected
+
+
+def test_provider_autodetection_uses_active_keys_before_local_ollama(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "AFSHA_PROVIDER",
+        "GROQ_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GITHUB_MODELS_TOKEN",
+        "GITHUB_TOKEN",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    monkeypatch.setenv("GROQ_API_KEY", "groq-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-key")
+    assert LLMGateway._select_provider(None) == "groq"
+
+    monkeypatch.delenv("GROQ_API_KEY")
+    assert LLMGateway._select_provider(None) == "gemini"
+
+    monkeypatch.delenv("GEMINI_API_KEY")
+    assert LLMGateway._select_provider(None) == "openrouter"
+
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+    monkeypatch.setenv("GITHUB_TOKEN", "retired-github-token")
+    assert LLMGateway._select_provider(None) == "ollama"
+
+
+def test_gateway_lists_models_from_provider_endpoint() -> None:
+    requests: list[httpx.Request] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {"id": "zeta-model", "object": "model", "created": 0, "owned_by": "groq"},
+                    {"id": "alpha-model", "object": "model", "created": 0, "owned_by": "groq"},
+                ],
+            },
+        )
+
+    gateway = LLMGateway(provider="groq", client=object())
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    gateway.client = AsyncOpenAI(
+        api_key="test-token",
+        base_url=gateway.base_url,
+        http_client=http_client,
+    )
+
+    async def list_and_close() -> list[str]:
+        try:
+            return await gateway.list_models()
+        finally:
+            await gateway.client.close()
+
+    assert asyncio.run(list_and_close()) == ["alpha-model", "zeta-model"]
+    assert requests[0].method == "GET"
+    assert requests[0].url.path == "/openai/v1/models"
+
+
 def test_gateway_uses_selected_provider_models() -> None:
     router = ModelRouter()
     gateway = LLMGateway(provider="github", client=object(), router=router)
@@ -398,6 +480,31 @@ def test_doctor_command_reports_provider_checks(monkeypatch: pytest.MonkeyPatch)
     assert result.exit_code == 0
     assert "GITHUB_MODELS_TOKEN, GITHUB_TOKEN: missing" in result.output
     assert "HTTP 401" in result.output
+
+
+def test_models_command_displays_live_provider_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeGateway:
+        provider = "groq"
+
+        def __init__(self) -> None:
+            self.client = SimpleNamespace(close=self.close)
+
+        async def list_models(self):
+            return ["alpha-model", "zeta-model"]
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(cli, "LLMGateway", lambda: FakeGateway())
+
+    result = CliRunner().invoke(cli.app, ["models"])
+
+    assert result.exit_code == 0
+    assert "Available models for groq" in result.output
+    assert "alpha-model" in result.output
+    assert "zeta-model" in result.output
 
 
 def test_interactive_debug_toggle_installs_and_removes_gateway_callback(

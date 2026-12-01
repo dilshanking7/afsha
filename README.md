@@ -10,14 +10,18 @@ python -m pip install -r requirements.txt
 python cli.py
 ```
 
-Set a provider credential in the environment, or use local Ollama. GitHub Models
-accepts an existing `GITHUB_MODELS_TOKEN` or `GITHUB_TOKEN`. Gemini, Groq, and
-OpenRouter use `GEMINI_API_KEY`, `GROQ_API_KEY`, and `OPENROUTER_API_KEY`.
-Provider and model overrides are available with `--provider` and `--model`.
+Set `GROQ_API_KEY`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY` to have Afsha
+auto-select that provider (in that priority order); with no hosted key it uses
+local Ollama. GitHub Models is not auto-selected. Provider and model overrides
+are available with `--provider` and `--model`.
 
-The interactive CLI supports `/skills`, `/memory [QUERY]`, `/doctor`, and
-`/swarm <task>`. Tool execution displays progress as tools run. The swarm
-processes tasks through Architect, Coder, and Reviewer roles.
+The interactive CLI supports `/skills`, `/memory [QUERY]`, `/models`, `/doctor`,
+and `/swarm <task>`. `/models` fetches the live model IDs available from the
+active provider; `python cli.py models` does the same. Default models are Groq
+`openai/gpt-oss-20b` / `llama-3.3-70b-versatile`, Gemini `gemini-2.5-flash`,
+and OpenRouter `meta-llama/llama-3.3-70b-instruct:free`.
+Tool execution displays progress as tools run. The swarm processes tasks
+through Architect, Coder, and Reviewer roles.
 
 ## Web dashboard and API
 

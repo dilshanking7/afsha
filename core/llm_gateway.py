@@ -45,20 +45,20 @@ PROVIDERS: dict[str, Provider] = {
     "gemini": Provider(
         "https://generativelanguage.googleapis.com/v1beta/openai/",
         "GEMINI_API_KEY",
-        "gemini-2.0-flash-lite",
-        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash",
     ),
     "groq": Provider(
         "https://api.groq.com/openai/v1",
         "GROQ_API_KEY",
-        "llama-3.1-8b-instant",
+        "openai/gpt-oss-20b",
         "llama-3.3-70b-versatile",
     ),
     "openrouter": Provider(
         "https://openrouter.ai/api/v1",
         "OPENROUTER_API_KEY",
-        "openrouter/free",
-        "anthropic/claude-sonnet-4",
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "meta-llama/llama-3.3-70b-instruct:free",
     ),
     "ollama": Provider(
         "http://localhost:11434/v1",
@@ -164,7 +164,8 @@ class LLMGateway:
                 supported = ", ".join(PROVIDERS)
                 raise ValueError(f"Unknown provider {selected!r}. Choose from: {supported}.")
             return selected
-        for name, config in PROVIDERS.items():
+        for name in ("groq", "gemini", "openrouter"):
+            config = PROVIDERS[name]
             key_names = config.key_envs or ((config.key_env,) if config.key_env else ())
             if any(os.getenv(key_name) for key_name in key_names):
                 return name
@@ -236,6 +237,25 @@ class LLMGateway:
     def select_model(self, prompt: str) -> str:
         """Return the explicit model override or the selected route."""
         return self.model or self.router.route(prompt)
+
+    async def list_models(self) -> list[str]:
+        """Fetch available model IDs from the active provider's models endpoint."""
+        try:
+            response = await self.client.models.list()
+        except Exception as error:
+            raise GatewayError(self.provider, [(self.base_url, error)]) from error
+        data = getattr(response, "data", None)
+        if data is None and isinstance(response, Mapping):
+            data = response.get("data")
+        if not isinstance(data, Sequence) or isinstance(data, (str, bytes)):
+            raise TypeError("Provider models response must contain a data list.")
+        model_ids: list[str] = []
+        for item in data:
+            model_id = item.get("id") if isinstance(item, Mapping) else getattr(item, "id", None)
+            if not isinstance(model_id, str) or not model_id:
+                raise ValueError("Provider models response contains an item without an ID.")
+            model_ids.append(model_id)
+        return sorted(model_ids)
 
     async def complete(
         self,

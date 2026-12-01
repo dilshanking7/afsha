@@ -10,7 +10,12 @@ from rich.console import Console
 from rich.prompt import Prompt
 
 from core.engine import AgentEngine
-from core.llm_gateway import LLMGateway, ModelRouter, PROVIDERS, diagnose_providers
+from core.llm_gateway import (
+    GatewayError,
+    LLMGateway,
+    PROVIDERS,
+    diagnose_providers,
+)
 from core.memory import recall_memory
 from core.skill_registry import load_skills, registry
 from core.swarm import AgentSwarm
@@ -78,6 +83,7 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                     "[cyan]/auto[/cyan] restore routing; "
                     "[cyan]/skills[/cyan] list tools; "
                     "[cyan]/memory [QUERY][/cyan] recall memories; "
+                    "[cyan]/models[/cyan] list live models for the active provider; "
                     "[cyan]/mcp load[/cyan] load trusted MCP tools; "
                     "[cyan]/doctor[/cyan] check provider connectivity; "
                     "[cyan]/debug on|off|toggle[/cyan] show gateway request diagnostics; "
@@ -93,6 +99,9 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                 continue
             if lowered == "/doctor":
                 await _print_doctor()
+                continue
+            if lowered == "/models":
+                await _print_models(agent.gateway)
                 continue
             if lowered == "/debug":
                 console.print(
@@ -243,15 +252,36 @@ async def _print_doctor() -> None:
         )
 
 
+async def _print_models(gateway: LLMGateway) -> None:
+    models = await gateway.list_models()
+    console.print(f"Available models for [cyan]{gateway.provider}[/cyan]:")
+    if not models:
+        console.print("No models were returned by the provider.")
+        return
+    for model in models:
+        console.print(f"[cyan]{model}[/cyan]")
+
+
 @app.command("models")
 def show_models() -> None:
-    """Show the router's fast and complex-task model choices."""
-    provider = LLMGateway._select_provider(None)
-    router = ModelRouter()
-    router.configure(provider)
-    console.print(f"Provider: [cyan]{provider}[/cyan]")
-    console.print(f"Fast/default: [cyan]{router.fast_model}[/cyan]")
-    console.print(f"Complex/coding: [cyan]{router.heavy_model}[/cyan]")
+    """Fetch and list models from the active provider."""
+    try:
+        gateway = LLMGateway()
+    except (RuntimeError, ValueError) as error:
+        console.print(f"[red]{error}[/red]")
+        raise typer.Exit(1) from error
+
+    async def list_and_close() -> None:
+        try:
+            await _print_models(gateway)
+        finally:
+            await gateway.client.close()
+
+    try:
+        asyncio.run(list_and_close())
+    except GatewayError as error:
+        console.print(f"[red]{error}[/red]")
+        raise typer.Exit(1) from error
 
 
 @app.command("providers")
