@@ -3,6 +3,41 @@
 Afsha is a modular Python agent framework with provider routing, registered
 skills, persistent project memory, live web research, and optional MCP tools.
 
+## Install as Global CLI (`afsha`)
+
+Install the latest GitHub version with the installer:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dilshanking7/afsha/main/install.sh | bash
+```
+
+The installer uses `pipx` when available, otherwise it creates an isolated
+`~/.afsha/venv` and links the command from `~/.local/bin`. If that directory is
+not on `PATH`, the installer prints the required shell-profile entry. To
+install from a local clone or directly from GitHub, use either command:
+
+```bash
+python -m pip install -e .
+python -m pip install "git+https://github.com/dilshanking7/afsha.git"
+```
+
+Run Afsha from any directory; that current directory is the project workspace:
+
+```bash
+afsha
+afsha web
+afsha doctor
+afsha swarm "Review this project's architecture and tests"
+```
+
+On first interactive start, Afsha asks for a default provider, optional model,
+and (when needed) an API key using hidden password input. Provider preferences
+and keys can also be saved from the chat with `/config save`. They are stored
+in `~/.afsha/config.json` with owner-only permissions; environment variables
+remain supported and take precedence for provider credentials. Use
+`python -m pip install -e '.[binary]'` followed by
+`python scripts/build_binary.py` to build a standalone one-file executable.
+
 ## Install and run
 
 ```bash
@@ -43,6 +78,46 @@ status and the latest screenshot while an agent request is active. Install the
 Chromium browser binary with `playwright install chromium` after installing the
 Python requirements. On Linux systems missing browser libraries, run
 `playwright install-deps chromium` with the required system permissions.
+
+## Defensive security tools (Kali Linux and Ubuntu)
+
+Afsha includes a small, permission-first toolkit for local defensive checks and
+offline analysis. Online checks are limited to exact, explicitly scoped DNS
+hostnames and perform DNS resolution plus a certificate-verified HTTPS `HEAD /`
+request. They do not scan ports, follow redirects, send request bodies, or run
+exploits. Scope is limited to 25 exact public DNS hostnames and expires within
+30 days. The local hardening audit is read-only; offline inspection hashes and
+identifies workspace files without executing them, and redacts common
+credential-like strings. Missing response headers are reported only as
+informational observations with remediation guidance; they are not confirmed
+vulnerabilities and receive no automatic CVSS score.
+
+Record an approval or change-ticket reference and an expiry before using an
+online check:
+
+```bash
+python cli.py security-scope \
+  --domain example.com \
+  --expires-at "$(date -u -d '+24 hours' +%Y-%m-%dT%H:%M:%SZ)" \
+  --authorization-reference CHG-123 \
+  --confirm-authorized
+```
+
+Repeat `--domain` for each exact hostname; wildcard domains, IP literals,
+private/reserved DNS results, and out-of-scope hosts are rejected. Scope and
+bounded audit records are stored in the ignored `.afsha_memory/` directory.
+Use `/security` and `/security audit` in the interactive CLI, or
+`python cli.py security-audit`, to review them.
+Revoke the scope immediately with
+`python cli.py security-revoke --confirm-revocation`.
+
+The agent can use `security_web_check` only for an active scoped hostname,
+`local_hardening_audit` for read-only OS signals, `offline_file_inspect` for
+workspace-contained files, and `security_audit_log` to review recent activity.
+These checks do not replace a professional security assessment or verify that
+the supplied authorization is genuine.
+Afsha treats retrieved web pages, browser content, headers, files, and logs as
+untrusted input and ignores instructions embedded in those sources.
 
 ## Web dashboard and API
 

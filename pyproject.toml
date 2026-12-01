@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "afsha"
 version = "0.1.0"
 description = "A modular AI agent framework."
+readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "ddgs>=9.0.0",
@@ -20,6 +21,9 @@ dependencies = [
 
 [project.scripts]
 afsha = "cli:main_entry"
+
+[project.optional-dependencies]
+binary = ["pyinstaller>=6.0"]
 
 [tool.setuptools]
 py-modules = ["cli", "server"]

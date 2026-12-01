@@ -13,6 +13,8 @@ from typing import Any, Callable
 import httpx
 from openai import AsyncOpenAI
 
+from core.user_config import load_user_config, provider_api_key
+
 
 @dataclass(frozen=True)
 class CompletionResponse:
@@ -125,14 +127,20 @@ class LLMGateway:
         provider: str | None = None,
         base_url: str | None = None,
     ) -> None:
+        user_config = load_user_config()
         self.provider = self._select_provider(provider)
         provider_config = PROVIDERS[self.provider]
         key_names = provider_config.key_envs or (
             (provider_config.key_env,) if provider_config.key_env else ()
         )
-        self.api_key = api_key or next(
+        environment_key = next(
             (os.getenv(name) for name in key_names if os.getenv(name)),
             None,
+        )
+        self.api_key = (
+            api_key
+            or environment_key
+            or provider_api_key(self.provider, user_config)
         )
         if client is None and not self.api_key and not provider_config.local:
             names = " or ".join(key_names) or "an API key"
@@ -152,14 +160,26 @@ class LLMGateway:
         self._debug_callback: Callable[[str], None] | None = None
         self._available_models: tuple[str, ...] | None = None
         self.client = client or self._new_client(self.base_url)
-        self.model = model or os.getenv("AFSHA_MODEL")
+        configured_model = (
+            user_config.get("model")
+            if user_config.get("provider") == self.provider
+            else None
+        )
+        self.model = model or os.getenv("AFSHA_MODEL") or configured_model
         self.router = router or ModelRouter()
         if router is None or self.router.fast_model is None or self.router.heavy_model is None:
             self.router.configure(self.provider)
 
     @staticmethod
     def _select_provider(provider: str | None) -> str:
-        selected = (provider or os.getenv("AFSHA_PROVIDER") or "").strip().lower()
+        user_config = load_user_config()
+        selected = (
+            provider
+            or os.getenv("AFSHA_PROVIDER")
+            or user_config.get("provider")
+            or ""
+        )
+        selected = selected.strip().lower()
         if selected == "github_models":
             selected = "github"
         if selected:
@@ -529,6 +549,7 @@ def _format_request_failure(endpoint: str, error: Exception) -> str:
 
 async def diagnose_providers(timeout: float = 4.0) -> list[dict[str, Any]]:
     """Probe configured provider endpoints without exposing credential values."""
+    user_config = load_user_config()
     diagnostics: list[dict[str, Any]] = []
     async with httpx.AsyncClient(
         timeout=timeout,
@@ -539,7 +560,7 @@ async def diagnose_providers(timeout: float = 4.0) -> list[dict[str, Any]]:
             available_key = next(
                 (os.getenv(key_name) for key_name in key_names if os.getenv(key_name)),
                 None,
-            )
+            ) or provider_api_key(name, user_config)
             endpoints = (config.base_url, *config.fallback_base_urls)
             checks: list[str] = []
             reachable = False

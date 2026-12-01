@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from typing import Optional
 
 import typer
 from rich.console import Console
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
 
 from core.engine import AgentEngine
 from core.llm_gateway import (
@@ -17,8 +18,21 @@ from core.llm_gateway import (
     diagnose_providers,
 )
 from core.memory import recall_memory
+from core.security_scope import (
+    configure_security_scope,
+    read_security_audit,
+    revoke_security_scope,
+    security_scope_status,
+)
 from core.skill_registry import load_skills, registry
 from core.swarm import AgentSwarm
+from core.user_config import (
+    load_user_config,
+    provider_api_key,
+    save_user_config,
+    user_config_path,
+    validate_api_key,
+)
 from skills.mcp_bridge import MCPBridge
 
 app = typer.Typer(help="Afsha — modular AI agent.", no_args_is_help=False)
@@ -48,11 +62,57 @@ def main(
     if context.invoked_subcommand is not None:
         return
     try:
+        if (
+            provider is None
+            and model is None
+            and api_key is None
+            and load_user_config().get("provider") is None
+        ):
+            _first_run_setup()
         agent = _engine(provider=provider, model=model, api_key=api_key)
-    except (RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         console.print(f"[red]{error}[/red]")
         raise typer.Exit(1) from error
     asyncio.run(_start_interactive(agent))
+
+
+def _first_run_setup() -> None:
+    console.print("[bold cyan]Afsha first-run setup[/bold cyan]")
+    config = load_user_config()
+    detected = LLMGateway._select_provider(None)
+    provider = Prompt.ask(
+        "Default provider",
+        choices=list(PROVIDERS),
+        default=detected,
+    )
+    saved_key = provider_api_key(provider, config)
+    provider_config = PROVIDERS[provider]
+    key_names = provider_config.key_envs or (
+        (provider_config.key_env,) if provider_config.key_env else ()
+    )
+    environment_key = next(
+        (os.getenv(name) for name in key_names if os.getenv(name)),
+        None,
+    )
+    api_key = saved_key or environment_key
+    store_key = bool(api_key and saved_key)
+    if not provider_config.local and not api_key:
+        api_key = validate_api_key(
+            Prompt.ask(f"{provider} API key", password=True)
+        )
+        store_key = True
+    elif environment_key and not saved_key:
+        store_key = Confirm.ask(
+            "Save the current environment API key in the owner-only Afsha config?",
+            default=False,
+        )
+    model = Prompt.ask("Default model (leave blank for automatic)", default="")
+    save_user_config(
+        provider,
+        model or None,
+        {provider: api_key} if api_key and store_key else None,
+    )
+    console.print(f"User preferences saved to {user_config_path()}.")
 
 
 async def _start_interactive(agent: AgentEngine) -> None:
@@ -91,6 +151,9 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                     "[cyan]/models[/cyan] list live models for the active provider; "
                     "[cyan]/mcp load[/cyan] load trusted MCP tools; "
                     "[cyan]/doctor[/cyan] check provider connectivity; "
+                    "[cyan]/security[/cyan] show authorization scope; "
+                    "[cyan]/security audit[/cyan] show recent security events; "
+                    "[cyan]/config save[/cyan] save provider, model, and API key globally; "
                     "[cyan]/debug on|off|toggle[/cyan] show gateway request diagnostics; "
                     "[cyan]/swarm TASK[/cyan] run architect/coder/reviewer."
                 )
@@ -104,6 +167,18 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                 continue
             if lowered == "/doctor":
                 await _print_doctor()
+                continue
+            if lowered == "/config":
+                _print_config_status()
+                continue
+            if lowered == "/config save":
+                _save_current_config(agent)
+                continue
+            if lowered in {"/security", "/security status"}:
+                _print_security_status()
+                continue
+            if lowered == "/security audit":
+                _print_security_audit()
                 continue
             if lowered == "/models":
                 await _print_models(agent.gateway)
@@ -258,6 +333,59 @@ def _print_memories(query: str = "") -> None:
         )
 
 
+def _print_security_status() -> None:
+    status = security_scope_status()
+    if not status["active"]:
+        console.print(
+            "No active security authorization scope. Configure exact authorized "
+            "hostnames with `python cli.py security-scope --help`."
+        )
+        return
+    console.print(
+        f"Authorized hostnames: {', '.join(status['domains'])}\n"
+        f"Expires: {status['expires_at']}"
+    )
+
+
+def _print_config_status() -> None:
+    config = load_user_config()
+    providers_with_keys = sorted(config["api_keys"])
+    console.print(
+        f"Global config: {user_config_path()}\n"
+        f"Default provider: {config['provider'] or 'auto'}\n"
+        f"Default model: {config['model'] or 'automatic'}\n"
+        f"Saved API keys: {', '.join(providers_with_keys) or 'none'}\n"
+        "Use /config save to save the current provider settings."
+    )
+
+
+def _save_current_config(agent: AgentEngine) -> None:
+    api_keys = (
+        {agent.gateway.provider: agent.gateway.api_key}
+        if agent.gateway.api_key and not PROVIDERS[agent.gateway.provider].local
+        else None
+    )
+    path = save_user_config(
+        agent.gateway.provider,
+        agent.gateway.model,
+        api_keys,
+    )
+    console.print(f"Provider preferences saved securely to {path}.")
+
+
+def _print_security_audit(limit: int = 50) -> None:
+    records = read_security_audit(limit)
+    if not records:
+        console.print("No security audit events recorded.")
+        return
+    for record in records:
+        console.print(
+            f"[cyan]{record.get('timestamp', '')} · {record.get('action', '')} · "
+            f"{record.get('status', '')}[/cyan] {record.get('target', '')} "
+            f"{record.get('details', '')}"
+        )
+
+
 async def _print_doctor() -> None:
     for item in await diagnose_providers():
         key_status = (
@@ -315,6 +443,119 @@ def show_providers() -> None:
 def show_memory(query: str = typer.Option("", "--query", "-q", help="Filter saved memories.")) -> None:
     """List persistent project memories."""
     _print_memories(query)
+
+
+@app.command("security-scope")
+def setup_security_scope(
+    domain: list[str] = typer.Option(
+        ...,
+        "--domain",
+        help="Exact authorized DNS hostname; repeat the option for multiple hosts.",
+    ),
+    expires_at: str = typer.Option(
+        ...,
+        "--expires-at",
+        help="ISO-8601 expiry with timezone, e.g. 2026-12-02T18:00:00Z (max 30 days).",
+    ),
+    authorization_reference: str = typer.Option(
+        ...,
+        "--authorization-reference",
+        help="Short internal approval or change-ticket reference; no sensitive text.",
+    ),
+    confirm_authorized: bool = typer.Option(
+        False,
+        "--confirm-authorized",
+        help="Confirm you are authorized to assess every exact hostname listed.",
+    ),
+) -> None:
+    """Configure the explicit, expiring scope for read-only public-web checks."""
+    try:
+        scope = configure_security_scope(
+            domains=domain,
+            expires_at=expires_at,
+            authorization_reference=authorization_reference,
+            confirmed=confirm_authorized,
+        )
+    except (OSError, PermissionError, RuntimeError, ValueError) as error:
+        console.print(f"[red]Security scope error: {error}[/red]")
+        raise typer.Exit(1) from error
+    console.print(
+        f"Security scope saved for {', '.join(scope['domains'])}; "
+        f"expires {scope['expires_at']}."
+    )
+
+
+@app.command("security-audit")
+def show_security_audit(
+    limit: int = typer.Option(50, "--limit", min=1, max=200),
+) -> None:
+    """Show recent local security-tool audit records."""
+    _print_security_audit(limit)
+
+
+@app.command("security-revoke")
+def revoke_security_scope_command(
+    confirm_revocation: bool = typer.Option(
+        False,
+        "--confirm-revocation",
+        help="Immediately remove the active host authorization scope.",
+    ),
+) -> None:
+    """Immediately revoke the configured online security-check scope."""
+    try:
+        revoke_security_scope(confirmed=confirm_revocation)
+    except (OSError, PermissionError, RuntimeError, ValueError) as error:
+        console.print(f"[red]Security scope error: {error}[/red]")
+        raise typer.Exit(1) from error
+    console.print("Security authorization scope revoked.")
+
+
+@app.command("web")
+def launch_web(
+    host: str = typer.Option("127.0.0.1", "--host"),
+    port: int = typer.Option(8000, "--port", min=1, max=65535),
+) -> None:
+    """Launch the FastAPI dashboard and live browser console."""
+    import uvicorn
+
+    from server import app as web_app
+
+    console.print(f"Afsha web console: http://{host}:{port}")
+    uvicorn.run(web_app, host=host, port=port, log_level="info")
+
+
+@app.command("swarm")
+def run_swarm(
+    task: str = typer.Argument(..., help="Task for the Architect/Coder/Reviewer swarm."),
+    provider: Optional[str] = typer.Option(None, "--provider"),
+    model: Optional[str] = typer.Option(None, "--model"),
+) -> None:
+    """Run one bounded Architect, Coder, and Reviewer task."""
+    try:
+        agent = _engine(provider=provider, model=model)
+    except (RuntimeError, ValueError) as error:
+        console.print(f"[red]{error}[/red]")
+        raise typer.Exit(1) from error
+
+    async def execute() -> None:
+        try:
+            result = await AgentSwarm(agent.gateway, agent.skills).run(
+                task,
+                on_tool_call=_tool_progress,
+                on_tool_error=_tool_warning,
+                on_role_start=lambda role: console.print(
+                    f"[bold blue]Swarm role: {role}[/bold blue]"
+                ),
+            )
+            console.print(f"[bold magenta]Swarm result[/bold magenta] {result}")
+        finally:
+            await agent.gateway.client.close()
+
+    try:
+        asyncio.run(execute())
+    except (GatewayError, RuntimeError, ValueError) as error:
+        console.print(f"[red]Afsha error: {error}[/red]")
+        raise typer.Exit(1) from error
 
 
 @app.command("doctor")
