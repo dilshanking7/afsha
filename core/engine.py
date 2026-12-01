@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
 from core.llm_gateway import (
@@ -106,7 +107,11 @@ class AgentEngine:
             Awaitable[None] | None,
         ] | None = None,
     ) -> str:
-        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        today = datetime.now().astimezone().date().isoformat()
+        system_content = f"{system_prompt}\n\nCurrent date: {today}."
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_content}
+        ]
         for item in history or ():
             if item.get("role") in {"user", "assistant"} and isinstance(item.get("content"), str):
                 messages.append({"role": item["role"], "content": item["content"]})
@@ -151,22 +156,10 @@ class AgentEngine:
                 return completion.content or ""
 
             seen_tool_calls: set[str] = set()
-            for index, tool_call in enumerate(tool_calls):
+            executed_tool_calls = 0
+            for tool_call in tool_calls:
                 function = tool_call["function"]
                 name = function["name"]
-                if index >= MAX_TOOL_CALLS_PER_TURN:
-                    content = (
-                        "Ignored: this turn is limited to 3 tool calls. "
-                        "Continue using the available tool results."
-                    )
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tool_call.get("id"),
-                            "content": content,
-                        }
-                    )
-                    continue
                 signature: str | None = None
                 try:
                     arguments = json.loads(function["arguments"] or "{}")
@@ -175,8 +168,14 @@ class AgentEngine:
                     signature = _tool_call_signature(name, arguments)
                     if signature in seen_tool_calls:
                         content = "Ignored duplicate tool call; reuse the earlier result."
+                    elif executed_tool_calls >= MAX_TOOL_CALLS_PER_TURN:
+                        content = (
+                            "Ignored: this turn is limited to 3 tool calls. "
+                            "Continue using the available tool results."
+                        )
                     else:
                         seen_tool_calls.add(signature)
+                        executed_tool_calls += 1
                         if failed_tool_calls.get(signature, 0) > self.max_retries:
                             content = (
                                 "Tool error: retry limit reached for this identical tool call."

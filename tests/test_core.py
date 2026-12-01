@@ -972,6 +972,11 @@ def test_engine_keeps_successful_parallel_results_when_a_tool_fails() -> None:
                                     ),
                                     call("4", "other_tool", {}),
                                     call("5", "web_search", {"query": "another search"}),
+                                    call(
+                                        "6",
+                                        "web_search",
+                                        {"query": "  WEATHER  "},
+                                    ),
                                 ],
                             }
                         }
@@ -1004,7 +1009,11 @@ def test_engine_keeps_successful_parallel_results_when_a_tool_fails() -> None:
     )
 
     assert answer == "The search found a source; the page was unavailable."
-    assert executions == ["search:weather", "fetch:https://example.test/missing"]
+    assert executions == [
+        "search:weather",
+        "fetch:https://example.test/missing",
+        "other",
+    ]
     assert len(warnings) == 1
     assert warnings[0][0] == "fetch_webpage"
     tool_observations = [
@@ -1015,4 +1024,6 @@ def test_engine_keeps_successful_parallel_results_when_a_tool_fails() -> None:
     assert "Found a useful source." in tool_observations[0]
     assert tool_observations[1] == "Ignored duplicate tool call; reuse the earlier result."
     assert tool_observations[2].startswith("Tool error: HTTP 404")
-    assert tool_observations[3].startswith("Ignored: this turn is limited to 3 tool calls.")
+    assert tool_observations[3] == "Other result."
+    assert tool_observations[4].startswith("Ignored: this turn is limited to 3 tool calls.")
+    assert tool_observations[5] == "Ignored duplicate tool call; reuse the earlier result."

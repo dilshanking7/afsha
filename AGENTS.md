@@ -25,6 +25,12 @@ testable, and explicit about their capabilities.
   type hints, and a useful docstring; never hide import or execution failures.
 - Web research must use bounded requests and reject private-network targets and
   unsafe redirects.
+- `skills/browser_agent.py` owns the shared Playwright session. Keep browser
+  navigation and every routed request on public HTTP(S) destinations, default
+  headless in cloud environments, bound action history, and store the latest
+  screenshot only in the ignored `.afsha_memory/` directory.
+- Browser UI/API status must not expose sensitive URL query values or typed
+  input contents. Serve screenshots separately from JSON status metadata.
 - Git mutations require explicit confirmation and must preserve recoverable
   history; inspect status and diffs before writing.
 - MCP server configuration is untrusted until explicitly enabled and marked

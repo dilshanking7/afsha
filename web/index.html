@@ -24,7 +24,7 @@
     h1 { margin: 0; font-size: 1.2rem; }
     .layout {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 300px;
+      grid-template-columns: minmax(0, 1.15fr) minmax(320px, .85fr);
       gap: 1rem;
       max-width: 1440px;
       margin: 0 auto;
@@ -51,6 +51,14 @@
     .user { background: #25314b; }
     .assistant { background: #1d2730; }
     .tools { color: #93c5fd; font-size: .85rem; margin-top: .5rem; }
+    #tools-log {
+      max-height: 120px;
+      overflow-y: auto;
+      border-top: 1px solid #293044;
+      padding: .5rem 1rem;
+      color: #a5b4fc;
+      font-size: .82rem;
+    }
     form { border-top: 1px solid #293044; padding: 1rem; }
     .settings {
       display: grid;
@@ -72,6 +80,26 @@
     .submit-row { display: flex; justify-content: flex-end; margin-top: .6rem; }
     aside { overflow-y: auto; padding: 1rem; }
     aside h2 { margin-top: 0; font-size: 1rem; }
+    #browser-panel { border-bottom: 1px solid #293044; padding-bottom: 1rem; }
+    #browser-panel summary { cursor: pointer; font-weight: 650; }
+    #browser-url, #browser-action {
+      overflow-wrap: anywhere;
+      margin: .55rem 0;
+    }
+    #browser-screen {
+      display: block;
+      width: 100%;
+      max-height: 55vh;
+      object-fit: contain;
+      background: #0b0e14;
+      border: 1px solid #293044;
+      border-radius: 8px;
+    }
+    #browser-history { padding-left: 1.2rem; font-size: .82rem; }
+    #browser-history li { margin: .4rem 0; overflow-wrap: anywhere; }
+    #browser-active { color: #86efac; }
+    #browser-error { color: #fca5a5; }
+    #skills-panel { margin-top: 1rem; }
     .skill { padding: .65rem 0; border-top: 1px solid #293044; }
     .skill strong { color: #a5b4fc; }
     .hint { color: #9aa5bb; font-size: .8rem; }
@@ -80,6 +108,7 @@
       .layout { grid-template-columns: 1fr; height: auto; }
       main { min-height: 65vh; }
       aside { max-height: 280px; }
+      #browser-screen { max-height: 45vh; }
       .settings { grid-template-columns: 1fr; }
       header { padding: 1rem; }
     }
@@ -93,6 +122,7 @@
   <div class="layout">
     <main>
       <div id="messages" aria-live="polite"></div>
+      <div id="tools-log" aria-live="polite">Tools log: waiting for agent activity.</div>
       <form id="chat-form">
         <div class="settings">
           <select id="provider" aria-label="LLM provider">
@@ -107,8 +137,19 @@
       </form>
     </main>
     <aside>
-      <h2>Loaded skills</h2>
-      <div id="skills" class="hint">Loading skills…</div>
+      <details id="browser-panel" open>
+        <summary>Live Browser View <span id="browser-active" class="hint">Idle</span></summary>
+        <div id="browser-url" class="hint">No active browser page.</div>
+        <div id="browser-action" class="hint">Waiting for browser actions.</div>
+        <div id="browser-error" class="hint"></div>
+        <img id="browser-screen" alt="Latest screenshot of the agent's browser" hidden>
+        <h3 class="hint">Recent browser steps</h3>
+        <ol id="browser-history"></ol>
+      </details>
+      <section id="skills-panel">
+        <h2>Loaded skills</h2>
+        <div id="skills" class="hint">Loading skills…</div>
+      </section>
     </aside>
   </div>
   <script>
@@ -116,7 +157,11 @@
     const form = document.querySelector("#chat-form");
     const status = document.querySelector("#status");
     const sendButton = document.querySelector("#send");
+    const toolsLog = document.querySelector("#tools-log");
+    const browserScreen = document.querySelector("#browser-screen");
     const sessionId = crypto.randomUUID();
+    let browserPollTimer = null;
+    let lastScreenshotUrl = "";
 
     function addMessage(role, text, tools = []) {
       const item = document.createElement("div");
@@ -168,6 +213,53 @@
       }
     }
 
+    async function refreshBrowser() {
+      try {
+        const response = await fetch("/api/browser/latest", { cache: "no-store" });
+        if (!response.ok) return;
+        const state = await response.json();
+        document.querySelector("#browser-active").textContent =
+          state.active ? "● Agent active" : "Idle";
+        document.querySelector("#browser-url").textContent =
+          state.url || "No active browser page.";
+        document.querySelector("#browser-action").textContent =
+          state.action || "Waiting for browser actions.";
+        document.querySelector("#browser-error").textContent =
+          state.error ? `Last error: ${state.error}` : "";
+        if (state.screenshot_url) {
+          const screenshotUrl = `${state.screenshot_url}?t=${Date.now()}`;
+          if (screenshotUrl !== lastScreenshotUrl) {
+            browserScreen.src = screenshotUrl;
+            browserScreen.hidden = false;
+            lastScreenshotUrl = screenshotUrl;
+          }
+        }
+        const history = document.querySelector("#browser-history");
+        history.replaceChildren();
+        for (const step of [...(state.history || [])].reverse().slice(0, 12)) {
+          const item = document.createElement("li");
+          item.textContent = `${step.timestamp} · ${step.action}: ${step.details} · ${step.status}${step.message ? ` — ${step.message}` : ""}`;
+          history.append(item);
+        }
+      } catch {
+        document.querySelector("#browser-action").textContent =
+          "Browser status is temporarily unavailable.";
+      }
+    }
+
+    function showTools(tools) {
+      if (!tools.length) return;
+      toolsLog.replaceChildren();
+      const heading = document.createElement("strong");
+      heading.textContent = "Tools log";
+      toolsLog.append(heading);
+      for (const name of tools) {
+        const row = document.createElement("div");
+        row.textContent = `⚙️ ${name}`;
+        toolsLog.append(row);
+      }
+    }
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const message = document.querySelector("#message").value.trim();
@@ -175,7 +267,10 @@
       addMessage("user", message);
       document.querySelector("#message").value = "";
       status.textContent = "";
+      toolsLog.textContent = "Tools log: agent is working.";
       sendButton.disabled = true;
+      await refreshBrowser();
+      browserPollTimer = window.setInterval(refreshBrowser, 1500);
       try {
         const response = await fetch("/api/chat", {
           method: "POST",
@@ -191,9 +286,15 @@
         const result = await response.json();
         if (!response.ok) throw new Error(result.detail || "Request failed.");
         addMessage("assistant", result.answer, result.tools_called);
+        showTools(result.tools_called || []);
       } catch (error) {
         status.textContent = error.message;
       } finally {
+        if (browserPollTimer !== null) {
+          window.clearInterval(browserPollTimer);
+          browserPollTimer = null;
+        }
+        await refreshBrowser();
         sendButton.disabled = false;
         document.querySelector("#message").focus();
       }

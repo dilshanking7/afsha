@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
+from collections.abc import AsyncGenerator
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -15,12 +17,23 @@ from pydantic import BaseModel, Field, SecretStr
 from core.engine import AgentEngine
 from core.llm_gateway import GatewayError, LLMGateway, PROVIDERS
 from core.skill_registry import load_skills, registry
+from skills.browser_agent import browser_session
 
 WEB_ROOT = Path(__file__).resolve().parent / "web"
 MAX_SESSIONS = 128
 MAX_HISTORY_MESSAGES = 20
 
-app = FastAPI(title="Afsha Developer API", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+    yield
+    await browser_session.close()
+
+
+app = FastAPI(
+    title="Afsha Developer API",
+    version="0.1.0",
+    lifespan=lifespan,
+)
 _sessions: dict[str, list[dict[str, str]]] = {}
 _session_locks: dict[str, asyncio.Lock] = {}
 load_skills()
@@ -59,6 +72,23 @@ async def list_providers() -> dict[str, Any]:
     }
 
 
+@app.get("/api/browser/latest")
+async def browser_latest() -> dict[str, Any]:
+    """Return current browser status and a URL for its latest screenshot."""
+    return await browser_session.status()
+
+
+@app.get("/api/browser/screenshot")
+async def browser_screenshot() -> FileResponse:
+    if not browser_session.screenshot_path.is_file():
+        raise HTTPException(status_code=404, detail="No browser screenshot is available.")
+    return FileResponse(
+        browser_session.screenshot_path,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.post("/api/chat")
 async def chat(request: ChatRequest) -> dict[str, Any]:
     prompt = request.message.strip()
@@ -93,10 +123,11 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
 
     tools_called: list[str] = []
 
-    def report_tool(name: str, arguments: dict[str, Any]) -> None:
+    def report_tool(name: str, _: dict[str, Any]) -> None:
         tools_called.append(name)
 
     async with lock:
+        await browser_session.set_active(True)
         try:
             answer = await AgentEngine(gateway).run(
                 prompt,
@@ -106,7 +137,10 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
         except (GatewayError, RuntimeError) as error:
             raise HTTPException(status_code=502, detail=str(error)) from error
         finally:
-            await gateway.client.close()
+            try:
+                await gateway.client.close()
+            finally:
+                await browser_session.set_active(False)
         history.extend(
             [
                 {"role": "user", "content": prompt},

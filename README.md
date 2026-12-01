@@ -7,6 +7,7 @@ skills, persistent project memory, live web research, and optional MCP tools.
 
 ```bash
 python -m pip install -r requirements.txt
+playwright install chromium
 python cli.py
 ```
 
@@ -27,6 +28,21 @@ through Architect, Coder, and Reviewer roles.
 Web search defaults to three results, extracted webpage text is limited to
 2,500 characters, and each tool result sent back to the model is limited to
 3,000 characters; older tool results are compacted to keep context bounded.
+
+## Browser automation
+
+The registered browser skills share a persistent Chromium page for navigation,
+clicking, typing, scrolling, and reading pages. Browser automation defaults to
+headless mode; set `AFSHA_BROWSER_HEADLESS=false` before starting Afsha to show
+the browser window on a local desktop. Only public HTTP(S) destinations are
+allowed. Each action saves its latest screenshot and a bounded action history
+under `.afsha_memory/`.
+
+The web console includes a collapsible **Live Browser View** that polls browser
+status and the latest screenshot while an agent request is active. Install the
+Chromium browser binary with `playwright install chromium` after installing the
+Python requirements. On Linux systems missing browser libraries, run
+`playwright install-deps chromium` with the required system permissions.
 
 ## Web dashboard and API
 
