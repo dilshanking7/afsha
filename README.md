@@ -38,6 +38,31 @@ remain supported and take precedence for provider credentials. Use
 `python -m pip install -e '.[binary]'` followed by
 `python scripts/build_binary.py` to build a standalone one-file executable.
 
+### Windows PowerShell
+
+From a cloned repository, run:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+.\install.ps1
+```
+
+Or download and run the installer:
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/dilshanking7/afsha/main/install.ps1 -OutFile install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+The installer creates an isolated `~\.afsha\venv`, adds `~\.afsha\bin` to the
+user PATH, and writes an `afsha.cmd` shim that launches `python -m cli` rather
+than the generated `afsha.exe`.
+
+Relative file paths use the directory Afsha was launched from. Explicit
+absolute paths such as `E:\Projects\notes.txt` and `~/Desktop/notes.txt` are
+supported; operating-system directories, SSH private paths, and
+`~/.afsha/config.json` remain blocked.
+
 ## Install and run
 
 ```bash

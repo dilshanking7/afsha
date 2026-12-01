@@ -65,7 +65,10 @@ testable, and explicit about their capabilities.
 
 ## Safety and reliability
 
-- File tools must remain confined to the active workspace.
+- Relative file-tool paths are rooted at the active workspace. Absolute paths
+  explicitly requested by the user may be accessed across drives and folders,
+  except protected OS/system locations and credential files such as
+  `~/.ssh/` and `~/.afsha/config.json`.
 - Shell tools must execute without shell interpolation, enforce time/output
   limits, and allow only reviewed local commands. Reject destructive,
   network-capable, and shell-interpreter commands rather than attempting them.

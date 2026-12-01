@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,10 +12,17 @@ from openai import AsyncOpenAI
 from typer.testing import CliRunner
 
 import cli
-from core.engine import AgentEngine
+from core.engine import AgentEngine, DEFAULT_SYSTEM_PROMPT
 from core.llm_gateway import GatewayError, LLMGateway, ModelRouter
 from core.skill_registry import SkillRegistry
-from skills.base_tools import read_file, run_shell, write_file
+from core.swarm import ROLE_PROMPTS
+from skills.base_tools import (
+    _is_protected_windows_path,
+    list_dir,
+    read_file,
+    run_shell,
+    write_file,
+)
 
 
 def test_model_router_separates_simple_and_coding_tasks() -> None:
@@ -678,13 +686,95 @@ def test_skill_loader_resolves_postponed_annotations(tmp_path: Path) -> None:
     }
 
 
-def test_file_tools_are_workspace_scoped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.chdir(tmp_path)
-    write_file("nested/note.txt", "hello")
+def test_file_tools_allow_explicit_absolute_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    requested_folder = tmp_path / "requested-folder"
+    workspace.mkdir()
+    requested_folder.mkdir()
+    monkeypatch.chdir(workspace)
+    target = requested_folder / "note.txt"
 
-    assert read_file("nested/note.txt") == "hello"
+    write_file(str(target), "outside the workspace")
+
+    assert read_file(str(target)) == "outside the workspace"
+    assert list_dir(str(requested_folder)) == ["note.txt"]
+
+
+def test_file_tools_keep_relative_paths_inside_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+
     with pytest.raises(ValueError, match="inside the current workspace"):
         read_file("../outside.txt")
+
+
+def test_file_tools_expand_home_paths_but_block_global_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    desktop = home / "Desktop"
+    desktop.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    (desktop / "notes.txt").write_text("desktop note", encoding="utf-8")
+
+    assert read_file("~/Desktop/notes.txt") == "desktop note"
+    with pytest.raises(PermissionError, match="protected"):
+        read_file("~/.afsha/config.json")
+
+
+def test_file_tools_block_sensitive_posix_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX sensitive path checks apply on Unix.")
+    monkeypatch.chdir(tmp_path)
+    protected_paths = [
+        "/etc/passwd",
+        "/usr/bin/python",
+        str(Path.home() / ".ssh" / "id_rsa"),
+        str(Path.home() / ".afsha" / "config.json"),
+    ]
+
+    for path in protected_paths:
+        with pytest.raises(PermissionError, match="protected"):
+            read_file(path)
+
+
+def test_windows_system_and_credential_paths_are_blocked() -> None:
+    for path in (
+        r"C:\Windows\System32\config\SAM",
+        r"C:\Program Files\Example\settings.ini",
+        r"D:\Users\Alice\.ssh\id_ed25519",
+        r"C:\Users\Alice\.afsha\config.json",
+    ):
+        assert _is_protected_windows_path(path)
+    assert not _is_protected_windows_path(r"E:\Users\Alice\Desktop\note.txt")
+
+
+def test_language_mirroring_is_in_engine_and_each_swarm_role() -> None:
+    instruction = (
+        "Always reply in the exact language and style the user uses "
+        "(e.g., if the user writes in Hinglish, Hindi, or English, respond "
+        "naturally in that same language)."
+    )
+
+    assert instruction in DEFAULT_SYSTEM_PROMPT
+    assert all(instruction in prompt for prompt in ROLE_PROMPTS.values())
+    assert "only when the user directly requests" in DEFAULT_SYSTEM_PROMPT
+    assert all(
+        "only when the user directly requests" in prompt
+        for prompt in ROLE_PROMPTS.values()
+    )
 
 
 def test_run_shell_blocks_destructive_commands() -> None:

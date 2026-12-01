@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import re
 import shlex
 import subprocess
-from pathlib import Path
-import re
+from pathlib import Path, PureWindowsPath
 
 from core.skill_registry import register_skill
 
@@ -31,45 +32,113 @@ def _workspace_root() -> Path:
     return Path.cwd().resolve()
 
 
+def _is_protected_windows_path(path: str) -> bool:
+    normalized = path.replace("/", "\\")
+    if normalized.startswith(("\\\\.\\", "\\\\?\\")):
+        return True
+    candidate = PureWindowsPath(normalized)
+    if candidate.drive.startswith("\\\\"):
+        return True
+    parts = [part.casefold() for part in candidate.parts]
+    blocked_root_names = {
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+    }
+    if len(parts) > 1 and parts[1] in blocked_root_names:
+        return True
+    if ".ssh" in parts:
+        return True
+    return any(
+        parts[index : index + 2] == [".afsha", "config.json"]
+        for index in range(len(parts) - 1)
+    )
+
+
+def _is_protected_path(path: Path) -> bool:
+    rendered = str(path)
+    if re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", rendered):
+        return _is_protected_windows_path(rendered)
+    if any(
+        path == Path(root) or Path(root) in path.parents
+        for root in (
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/boot",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/root",
+        )
+    ):
+        return True
+    parts = path.parts
+    if ".ssh" in parts:
+        return True
+    return any(
+        parts[index : index + 2] == (".afsha", "config.json")
+        for index in range(len(parts) - 1)
+    )
+
+
 def _workspace_path(path: str) -> Path:
-    candidate = (_workspace_root() / path).resolve()
-    try:
-        candidate.relative_to(_workspace_root())
-    except ValueError as error:
-        raise ValueError("Path must remain inside the current workspace.") from error
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("Path must be a non-empty string.")
+    normalized = os.path.expanduser(path.strip())
+    if os.name != "nt" and re.match(r"^[A-Za-z]:[\\/]", normalized):
+        raise ValueError("Windows drive paths can only be accessed on Windows.")
+    requested = Path(normalized)
+    root = _workspace_root()
+    candidate = (requested if requested.is_absolute() else root / requested).resolve()
+    if not requested.is_absolute():
+        try:
+            candidate.relative_to(root)
+        except ValueError as error:
+            raise ValueError(
+                "Relative paths must remain inside the current workspace."
+            ) from error
+    if _is_protected_path(candidate):
+        raise PermissionError(
+            "Access to protected operating-system or credential paths is blocked."
+        )
     return candidate
 
 
 @register_skill
 def read_file(path: str) -> str:
-    """Read a UTF-8 text file inside the current workspace.
+    """Read a UTF-8 text file in the workspace or at an explicitly requested path.
 
     Args:
-        path: Workspace-relative path of the file to read.
+        path: Workspace-relative or explicit absolute path of the file to read.
     """
     return _workspace_path(path).read_text(encoding="utf-8")
 
 
 @register_skill
 def write_file(path: str, content: str) -> str:
-    """Write UTF-8 text to a file inside the current workspace.
+    """Write UTF-8 text in the workspace or to an explicitly requested path.
 
     Args:
-        path: Workspace-relative path of the file to write.
+        path: Workspace-relative or explicit absolute path of the file to write.
         content: Complete text content to write.
     """
     target = _workspace_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
-    return f"Wrote {len(content)} characters to {target.relative_to(_workspace_root())}."
+    root = _workspace_root()
+    display_path = target.relative_to(root) if target.is_relative_to(root) else target
+    return f"Wrote {len(content)} characters to {display_path}."
 
 
 @register_skill
 def list_dir(path: str = ".") -> list[str]:
-    """List names in a workspace directory.
+    """List names in the workspace or an explicitly requested directory.
 
     Args:
-        path: Workspace-relative directory path; defaults to the workspace root.
+        path: Workspace-relative or explicit absolute directory path.
     """
     target = _workspace_path(path)
     if not target.is_dir():
