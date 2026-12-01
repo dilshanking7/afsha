@@ -28,7 +28,7 @@ def test_current_provider_model_defaults(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.delenv("AFSHA_FAST_MODEL", raising=False)
     monkeypatch.delenv("AFSHA_HEAVY_MODEL", raising=False)
     expected_models = {
-        "groq": ("llama-3.3-70b-versatile", "llama-3.3-70b-versatile"),
+        "groq": ("openai/gpt-oss-20b", "openai/gpt-oss-120b"),
         "gemini": ("gemini-2.5-flash", "gemini-2.5-flash"),
         "openrouter": (
             "meta-llama/llama-3.3-70b-instruct:free",
@@ -104,6 +104,96 @@ def test_gateway_lists_models_from_provider_endpoint() -> None:
     assert asyncio.run(list_and_close()) == ["alpha-model", "zeta-model"]
     assert requests[0].method == "GET"
     assert requests[0].url.path == "/openai/v1/models"
+
+
+def test_gateway_dynamically_selects_available_groq_model() -> None:
+    requested_models: list[str] = []
+    model_list_requests = 0
+
+    class FakeClient:
+        class Models:
+            async def list(self):
+                nonlocal model_list_requests
+                model_list_requests += 1
+                return SimpleNamespace(
+                    data=[
+                        SimpleNamespace(id="openai/gpt-oss-20b"),
+                        SimpleNamespace(id="openai/gpt-oss-120b"),
+                        SimpleNamespace(id="llama-3.3-70b-versatile"),
+                    ]
+                )
+
+        class Completions:
+            async def create(self, **kwargs):
+                requested_models.append(kwargs["model"])
+                return "ok"
+
+        def __init__(self) -> None:
+            self.models = self.Models()
+            self.chat = SimpleNamespace(
+                completions=self.Completions(),
+            )
+
+    gateway = LLMGateway(provider="groq", client=FakeClient())
+
+    async def verify() -> None:
+        await gateway.complete([{"role": "user", "content": "hello"}])
+        await gateway.complete(
+            [{"role": "user", "content": "Implement a code change"}]
+        )
+
+    asyncio.run(verify())
+
+    assert requested_models == ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+    assert model_list_requests == 1
+
+
+def test_gateway_uses_configured_model_when_live_catalog_is_unavailable() -> None:
+    requested_models: list[str] = []
+
+    class FakeClient:
+        class Models:
+            async def list(self):
+                raise ConnectionError("catalog temporarily unavailable")
+
+        class Completions:
+            async def create(self, **kwargs):
+                requested_models.append(kwargs["model"])
+                return "ok"
+
+        def __init__(self) -> None:
+            self.models = self.Models()
+            self.chat = SimpleNamespace(completions=self.Completions())
+
+    gateway = LLMGateway(provider="groq", client=FakeClient())
+
+    asyncio.run(gateway.complete([{"role": "user", "content": "hello"}]))
+
+    assert requested_models == ["openai/gpt-oss-20b"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "available", "prompt", "expected"),
+    [
+        ("gemini", ("gemini-2.5-flash", "gemini-2.0-flash"), "hello", "gemini-2.5-flash"),
+        (
+            "openrouter",
+            ("vendor/model:free", "vendor/model:paid"),
+            "hello",
+            "vendor/model:free",
+        ),
+    ],
+)
+def test_gateway_prefers_provider_active_model_variants(
+    provider: str,
+    available: tuple[str, ...],
+    prompt: str,
+    expected: str,
+) -> None:
+    gateway = LLMGateway(provider=provider, client=object())
+    gateway._available_models = available
+
+    assert asyncio.run(gateway.resolve_model(prompt)) == expected
 
 
 def test_gateway_uses_selected_provider_models() -> None:
@@ -533,6 +623,20 @@ def test_interactive_debug_toggle_installs_and_removes_gateway_callback(
     assert gateway.callbacks == [None, cli._print_gateway_debug, None]
 
 
+def test_cli_tool_warning_is_clean_and_visible(monkeypatch: pytest.MonkeyPatch) -> None:
+    output: list[str] = []
+
+    class FakeConsole:
+        def print(self, text: str, **kwargs) -> None:
+            output.append(text)
+
+    monkeypatch.setattr(cli, "console", FakeConsole())
+
+    cli._tool_warning("fetch_webpage", "Tool error: HTTP 404 Not Found")
+
+    assert output == ["⚠️ Tool warning: fetch_webpage: Tool error: HTTP 404 Not Found"]
+
+
 def test_skill_schema_uses_annotations_and_docstring() -> None:
     skills = SkillRegistry()
 
@@ -814,3 +918,101 @@ def test_engine_truncates_tool_error_outputs_too() -> None:
         if message["role"] == "tool"
     )
     assert len(tool_output) == 3_000
+
+
+def test_engine_keeps_successful_parallel_results_when_a_tool_fails() -> None:
+    skills = SkillRegistry()
+    executions: list[str] = []
+    warnings: list[tuple[str, str]] = []
+
+    def web_search(query: str) -> str:
+        executions.append(f"search:{query}")
+        return "Found a useful source."
+
+    def fetch_webpage(url: str) -> str:
+        executions.append(f"fetch:{url}")
+        request = httpx.Request("GET", url)
+        response = httpx.Response(404, request=request)
+        raise httpx.HTTPStatusError(
+            "Page was not found",
+            request=request,
+            response=response,
+        )
+
+    def other_tool() -> str:
+        executions.append("other")
+        return "Other result."
+
+    skills.register(web_search)
+    skills.register(fetch_webpage)
+    skills.register(other_tool)
+
+    def call(call_id: str, name: str, arguments: dict[str, str]) -> dict[str, object]:
+        return {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }
+
+    class FakeGateway:
+        def __init__(self) -> None:
+            self.responses = [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    call("1", "web_search", {"query": "weather"}),
+                                    call("2", "web_search", {"query": "  WEATHER  "}),
+                                    call(
+                                        "3",
+                                        "fetch_webpage",
+                                        {"url": "https://example.test/missing"},
+                                    ),
+                                    call("4", "other_tool", {}),
+                                    call("5", "web_search", {"query": "another search"}),
+                                ],
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "The search found a source; the page was unavailable.",
+                            }
+                        }
+                    ]
+                },
+            ]
+            self.requests = []
+
+        async def complete(self, messages, tools=None):
+            self.requests.append([dict(message) for message in messages])
+            return self.responses.pop(0)
+
+    gateway = FakeGateway()
+
+    answer = asyncio.run(
+        AgentEngine(gateway, skills=skills).run(
+            "Search and inspect the source.",
+            on_tool_error=lambda name, error: warnings.append((name, error)),
+        )
+    )
+
+    assert answer == "The search found a source; the page was unavailable."
+    assert executions == ["search:weather", "fetch:https://example.test/missing"]
+    assert len(warnings) == 1
+    assert warnings[0][0] == "fetch_webpage"
+    tool_observations = [
+        message["content"]
+        for message in gateway.requests[1]
+        if message["role"] == "tool"
+    ]
+    assert "Found a useful source." in tool_observations[0]
+    assert tool_observations[1] == "Ignored duplicate tool call; reuse the earlier result."
+    assert tool_observations[2].startswith("Tool error: HTTP 404")
+    assert tool_observations[3].startswith("Ignored: this turn is limited to 3 tool calls.")

@@ -17,9 +17,10 @@ are available with `--provider` and `--model`.
 
 The interactive CLI supports `/skills`, `/memory [QUERY]`, `/models`, `/doctor`,
 and `/swarm <task>`. `/models` fetches the live model IDs available from the
-active provider; `python cli.py models` does the same. Default models are Groq
-`llama-3.3-70b-versatile`, Gemini `gemini-2.5-flash`,
-and OpenRouter `meta-llama/llama-3.3-70b-instruct:free`.
+active provider; `python cli.py models` does the same. Groq dynamically prefers
+available `openai/gpt-oss-120b` / `openai/gpt-oss-20b`, then Qwen or Llama
+variants; Gemini prefers `gemini-2.5-flash`, and OpenRouter prefers `:free`
+models.
 Tool execution displays progress as tools run. The swarm processes tasks
 through Architect, Coder, and Reviewer roles.
 

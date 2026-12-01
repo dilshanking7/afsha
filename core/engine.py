@@ -25,6 +25,7 @@ DEFAULT_SYSTEM_PROMPT = (
 MAX_TOOL_OUTPUT_CHARS = 3_000
 MAX_COMPACT_TOOL_OUTPUT_CHARS = 200
 MAX_TOOL_CONTEXT_CHARS = 5_000
+MAX_TOOL_CALLS_PER_TURN = 3
 
 
 def _truncate_tool_output(content: str, limit: int) -> str:
@@ -52,6 +53,24 @@ def _compact_tool_messages(messages: list[dict[str, Any]]) -> None:
         compacted = _truncate_tool_output(content, min(limit, remaining))
         message["content"] = compacted
         remaining -= len(compacted)
+
+
+def _tool_call_signature(name: str, arguments: dict[str, Any]) -> str:
+    normalized = dict(arguments)
+    if name == "web_search" and isinstance(normalized.get("query"), str):
+        normalized["query"] = " ".join(normalized["query"].split()).casefold()
+    return json.dumps([name, normalized], ensure_ascii=False, sort_keys=True)
+
+
+def _format_tool_error(error: Exception) -> str:
+    response = getattr(error, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if isinstance(status_code, int):
+        reason = getattr(response, "reason_phrase", "")
+        url = getattr(response, "url", None)
+        details = " ".join(str(part) for part in (reason, f"for {url}" if url else "") if part)
+        return f"Tool error: HTTP {status_code} {details}".rstrip()
+    return f"Tool error: {type(error).__name__}: {error}"
 
 
 class AgentEngine:
@@ -82,14 +101,18 @@ class AgentEngine:
             [str, dict[str, Any]],
             Awaitable[None] | None,
         ] | None = None,
+        on_tool_error: Callable[
+            [str, str],
+            Awaitable[None] | None,
+        ] | None = None,
     ) -> str:
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for item in history or ():
             if item.get("role") in {"user", "assistant"} and isinstance(item.get("content"), str):
                 messages.append({"role": item["role"], "content": item["content"]})
         messages.append({"role": "user", "content": prompt})
-        recovery_rounds = 0
         tool_format_retries = 0
+        failed_tool_calls: dict[str, int] = {}
 
         for _ in range(self.max_turns):
             _compact_tool_messages(messages)
@@ -127,25 +150,57 @@ class AgentEngine:
             if not tool_calls:
                 return completion.content or ""
 
-            had_error = False
-            for tool_call in tool_calls:
+            seen_tool_calls: set[str] = set()
+            for index, tool_call in enumerate(tool_calls):
                 function = tool_call["function"]
+                name = function["name"]
+                if index >= MAX_TOOL_CALLS_PER_TURN:
+                    content = (
+                        "Ignored: this turn is limited to 3 tool calls. "
+                        "Continue using the available tool results."
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tool_call.get("id"),
+                            "content": content,
+                        }
+                    )
+                    continue
+                signature: str | None = None
                 try:
                     arguments = json.loads(function["arguments"] or "{}")
                     if not isinstance(arguments, dict):
                         raise TypeError("Tool arguments must be a JSON object.")
-                    if on_tool_call:
-                        callback_result = on_tool_call(function["name"], arguments)
-                        if inspect.isawaitable(callback_result):
-                            await callback_result
-                    result = await self.skills.execute(function["name"], arguments)
-                    content = tool_result_text(result)
+                    signature = _tool_call_signature(name, arguments)
+                    if signature in seen_tool_calls:
+                        content = "Ignored duplicate tool call; reuse the earlier result."
+                    else:
+                        seen_tool_calls.add(signature)
+                        if failed_tool_calls.get(signature, 0) > self.max_retries:
+                            content = (
+                                "Tool error: retry limit reached for this identical tool call."
+                            )
+                            if on_tool_error:
+                                warning = on_tool_error(name, content)
+                                if inspect.isawaitable(warning):
+                                    await warning
+                        else:
+                            if on_tool_call:
+                                callback_result = on_tool_call(name, arguments)
+                                if inspect.isawaitable(callback_result):
+                                    await callback_result
+                            result = await self.skills.execute(name, arguments)
+                            failed_tool_calls.pop(signature, None)
+                            content = tool_result_text(result)
                 except Exception as error:
-                    had_error = True
-                    content = json.dumps(
-                        {"error": f"{type(error).__name__}: {error}"},
-                        ensure_ascii=False,
-                    )
+                    if signature is not None:
+                        failed_tool_calls[signature] = failed_tool_calls.get(signature, 0) + 1
+                    content = _format_tool_error(error)
+                    if on_tool_error:
+                        warning = on_tool_error(name, content)
+                        if inspect.isawaitable(warning):
+                            await warning
                 content = _truncate_tool_output(content, MAX_TOOL_OUTPUT_CHARS)
                 messages.append(
                     {
@@ -155,10 +210,4 @@ class AgentEngine:
                     }
                 )
 
-            if had_error:
-                recovery_rounds += 1
-                if recovery_rounds > self.max_retries:
-                    raise RuntimeError(
-                        f"Tool execution failed after {self.max_retries} recovery retries."
-                    )
         raise RuntimeError(f"Agent exceeded its limit of {self.max_turns} model turns.")

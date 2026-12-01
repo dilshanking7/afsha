@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -51,8 +52,8 @@ PROVIDERS: dict[str, Provider] = {
     "groq": Provider(
         "https://api.groq.com/openai/v1",
         "GROQ_API_KEY",
-        "llama-3.3-70b-versatile",
-        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-20b",
+        "openai/gpt-oss-120b",
     ),
     "openrouter": Provider(
         "https://openrouter.ai/api/v1",
@@ -149,6 +150,7 @@ class LLMGateway:
         self._injected_client = client is not None
         self._last_http_response: dict[str, Any] | None = None
         self._debug_callback: Callable[[str], None] | None = None
+        self._available_models: tuple[str, ...] | None = None
         self.client = client or self._new_client(self.base_url)
         self.model = model or os.getenv("AFSHA_MODEL")
         self.router = router or ModelRouter()
@@ -239,10 +241,13 @@ class LLMGateway:
         """Return the explicit model override or the selected route."""
         return self.model or self.router.route(prompt)
 
-    async def list_models(self) -> list[str]:
+    async def list_models(self, timeout: float = 2.0) -> list[str]:
         """Fetch available model IDs from the active provider's models endpoint."""
         try:
-            response = await self.client.models.list()
+            response = await asyncio.wait_for(
+                self.client.models.list(),
+                timeout=timeout,
+            )
         except Exception as error:
             raise GatewayError(self.provider, [(self.base_url, error)]) from error
         data = getattr(response, "data", None)
@@ -256,7 +261,63 @@ class LLMGateway:
             if not isinstance(model_id, str) or not model_id:
                 raise ValueError("Provider models response contains an item without an ID.")
             model_ids.append(model_id)
-        return sorted(model_ids)
+        self._available_models = tuple(sorted(model_ids))
+        return list(self._available_models)
+
+    async def resolve_model(self, prompt: str) -> str:
+        """Prefer a model returned by the account's live catalog, else use defaults."""
+        fallback_model = self.select_model(prompt)
+        if self.model or self.provider not in {"groq", "gemini", "openrouter"}:
+            return fallback_model
+        if self._available_models is None:
+            try:
+                await self.list_models(timeout=2.0)
+            except (GatewayError, TypeError, ValueError):
+                self._available_models = ()
+        selected = self._select_available_model(prompt)
+        return selected or fallback_model
+
+    def _select_available_model(self, prompt: str) -> str | None:
+        available = set(self._available_models or ())
+        if not available:
+            return None
+        configured = self.select_model(prompt)
+        if configured in available:
+            return configured
+        is_complex = (
+            self.router.heavy_model != self.router.fast_model
+            and configured == self.router.heavy_model
+        )
+        if self.provider == "groq":
+            fast_priority = (
+                "openai/gpt-oss-20b",
+                "qwen/qwen3-32b",
+                "openai/gpt-oss-120b",
+            )
+            heavy_priority = (
+                "openai/gpt-oss-120b",
+                "qwen/qwen3-32b",
+                "openai/gpt-oss-20b",
+            )
+            priorities = heavy_priority if is_complex else fast_priority
+            for model_id in priorities:
+                if model_id in available:
+                    return model_id
+            llama_models = sorted(model_id for model_id in available if "llama" in model_id.lower())
+            return llama_models[0] if llama_models else None
+        if self.provider == "gemini":
+            if "gemini-2.5-flash" in available:
+                return "gemini-2.5-flash"
+            gemini_models = sorted(
+                model_id for model_id in available if model_id.lower().startswith("gemini-")
+            )
+            return gemini_models[0] if gemini_models else None
+        if self.provider == "openrouter":
+            free_models = sorted(model_id for model_id in available if model_id.endswith(":free"))
+            if configured in free_models:
+                return configured
+            return free_models[0] if free_models else None
+        return None
 
     async def complete(
         self,
@@ -270,7 +331,7 @@ class LLMGateway:
             for message in reversed(messages)
             if message.get("role") == "user"
         )
-        selected_model = model or self.select_model(prompt)
+        selected_model = model or await self.resolve_model(prompt)
         request: dict[str, Any] = {
             "model": selected_model,
             "messages": list(messages),

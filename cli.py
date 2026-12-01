@@ -52,11 +52,16 @@ def main(
     except (RuntimeError, ValueError) as error:
         console.print(f"[red]{error}[/red]")
         raise typer.Exit(1) from error
+    asyncio.run(_start_interactive(agent))
+
+
+async def _start_interactive(agent: AgentEngine) -> None:
+    model = await agent.gateway.resolve_model("")
     console.print(
         f"[bold cyan]Afsha[/bold cyan] — {agent.gateway.provider} "
-        f"({agent.gateway.select_model('')}); type [bold]help[/bold] or [bold]exit[/bold]."
+        f"({model}); type [bold]help[/bold] or [bold]exit[/bold]."
     )
-    asyncio.run(_interactive(agent))
+    await _interactive(agent)
 
 
 async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
@@ -145,6 +150,7 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                 result = await swarm.run(
                     task,
                     on_tool_call=_tool_progress,
+                    on_tool_error=_tool_warning,
                     on_role_start=lambda role: console.print(
                         f"[bold blue]Swarm role: {role}[/bold blue]"
                     ),
@@ -179,12 +185,17 @@ async def _interactive(agent: AgentEngine, load_mcp: bool = False) -> None:
                 agent.gateway.set_debug_callback(
                     _print_gateway_debug if debug_enabled else None
                 )
+                model = await agent.gateway.resolve_model("")
                 console.print(
                     f"Switched to [cyan]{agent.gateway.provider}[/cyan] "
-                    f"({agent.gateway.select_model('')})."
+                    f"({model})."
                 )
                 continue
-            response = await agent.run(prompt, on_tool_call=_tool_progress)
+            response = await agent.run(
+                prompt,
+                on_tool_call=_tool_progress,
+                on_tool_error=_tool_warning,
+            )
             console.print(f"[bold magenta]Afsha[/bold magenta] {response}")
         except Exception as error:
             console.print(f"[red]Afsha error: {error}[/red]")
@@ -210,6 +221,14 @@ def _tool_progress(name: str, arguments: dict[str, object]) -> None:
 
 def _print_gateway_debug(details: str) -> None:
     console.print(details, markup=False)
+
+
+def _tool_warning(name: str, error: str) -> None:
+    console.print(
+        f"⚠️ Tool warning: {name}: {error}",
+        markup=False,
+        style="yellow",
+    )
 
 
 @app.command("skills")

@@ -42,6 +42,7 @@ class AgentSwarm:
         self,
         task: str,
         on_tool_call: Callable[[str, dict[str, Any]], Awaitable[None] | None] | None = None,
+        on_tool_error: Callable[[str, str], Awaitable[None] | None] | None = None,
         on_role_start: Callable[[str], Awaitable[None] | None] | None = None,
     ) -> str:
         if not task.strip():
@@ -64,5 +65,6 @@ class AgentSwarm:
                 prompt,
                 system_prompt=instructions,
                 on_tool_call=on_tool_call,
+                on_tool_error=on_tool_error,
             )
         return results["Reviewer"]
