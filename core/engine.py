@@ -179,7 +179,11 @@ class AgentEngine:
                     tools=self.skills.tool_schemas(),
                 )
             except GatewayError as error:
-                if error.tool_use_failed and tool_format_retries == 0:
+                if (
+                    error.tool_use_failed
+                    and not error.tool_retry_attempted
+                    and tool_format_retries == 0
+                ):
                     tool_format_retries += 1
                     messages.append(
                         {

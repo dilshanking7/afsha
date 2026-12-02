@@ -80,10 +80,12 @@ class GatewayError(RuntimeError):
         self,
         provider: str,
         failures: list[tuple[str, Exception]],
+        tool_retry_attempted: bool = False,
     ) -> None:
         self.provider = provider
         self.failures = failures
         self.tool_use_failed = any(_is_tool_use_failed(error) for _, error in failures)
+        self.tool_retry_attempted = tool_retry_attempted
         details = "; ".join(
             _format_request_failure(url, error) for url, error in failures
         )
@@ -366,6 +368,7 @@ class LLMGateway:
                 for endpoint in self._fallback_urls
             )
         failures: list[tuple[str, Exception]] = []
+        tool_retry_attempted = False
         for index, (endpoint, client) in enumerate(attempts):
             request["model"] = _model_for_endpoint(selected_model, endpoint)
             self._last_http_response = None
@@ -383,9 +386,57 @@ class LLMGateway:
             except Exception as error:
                 self._emit_debug(endpoint, request["model"], error=error)
                 failures.append((endpoint, error))
+                if (
+                    self.provider == "groq"
+                    and not tool_retry_attempted
+                    and _is_tool_use_failed(error)
+                ):
+                    tool_retry_attempted = True
+                    registered_tool_names = [
+                        function["name"]
+                        for tool in tools or []
+                        if isinstance(tool, Mapping)
+                        and isinstance((function := tool.get("function")), Mapping)
+                        and isinstance(function.get("name"), str)
+                    ]
+                    retry_request = dict(request)
+                    retry_request["messages"] = [
+                        *request["messages"],
+                        {
+                            "role": "user",
+                            "content": (
+                                "The previous request attempted to call an unregistered tool. "
+                                "Registered tool names (exact): "
+                                f"{json.dumps(registered_tool_names)}. Retry the original task "
+                                "using only these tools and their supplied schemas. If none "
+                                "applies, answer without calling a tool."
+                            ),
+                        },
+                    ]
+                    try:
+                        raw_result = await client.chat.completions.create(**retry_request)
+                        result = normalize_completion_response(raw_result)
+                    except Exception as retry_error:
+                        self._emit_debug(endpoint, request["model"], error=retry_error)
+                        failures.append((endpoint, retry_error))
+                        if index + 1 >= len(attempts) or not _should_fail_over(retry_error):
+                            break
+                    else:
+                        if index:
+                            self.base_url = endpoint
+                            self.client = client
+                            self._fallback_urls = tuple(
+                                url for url, _ in attempts[index + 1 :]
+                            )
+                        self._emit_debug(endpoint, request["model"], response=result)
+                        return result
                 if index + 1 >= len(attempts) or not _should_fail_over(error):
                     break
-        raise GatewayError(self.provider, failures) from failures[-1][1]
+        raise GatewayError(
+            self.provider,
+            failures,
+            tool_retry_attempted=tool_retry_attempted,
+        ) from failures[-1][1]
 
 
 def _as_mapping(value: Any, label: str) -> dict[str, Any]:

@@ -726,10 +726,15 @@ def test_file_tools_search_names_and_empty_list_dir_path(
     nested.mkdir(parents=True)
     (workspace / "notes.txt").write_text("notes", encoding="utf-8")
     (nested / "meeting-notes.md").write_text("meeting", encoding="utf-8")
+    (workspace / "memo.txt").write_text("contains notes in its body", encoding="utf-8")
     monkeypatch.chdir(workspace)
 
     assert list_dir("") == list_dir(".")
-    assert search_files("NOTES") == ["nested/meeting-notes.md", "notes.txt"]
+    assert search_files("NOTES") == [
+        "memo.txt",
+        "nested/meeting-notes.md",
+        "notes.txt",
+    ]
 
 
 def test_file_tools_keep_relative_paths_inside_workspace(
@@ -928,6 +933,79 @@ def test_engine_retries_groq_tool_use_failed_once_with_format_guidance() -> None
         AgentEngine(gateway, skills=SkillRegistry()).run("Run the requested tool.")
     ) == "Recovered."
     assert gateway.calls == 2
+
+
+def test_groq_gateway_retries_tool_use_failed_with_registered_tools_once() -> None:
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    response = httpx.Response(
+        400,
+        json={"error": {"code": "tool_use_failed", "message": "unknown tool"}},
+        request=request,
+    )
+    error = httpx.HTTPStatusError("Bad Request", request=request, response=response)
+    calls: list[dict[str, object]] = []
+
+    class FakeClient:
+        class Completions:
+            async def create(self, **kwargs):
+                calls.append(kwargs)
+                if len(calls) == 1:
+                    raise error
+                return {"choices": [{"message": {"role": "assistant", "content": "Recovered."}}]}
+
+        def __init__(self) -> None:
+            self.chat = SimpleNamespace(completions=self.Completions())
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "search_files",
+                "description": "Search files.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    gateway = LLMGateway(provider="groq", model="test-model", client=FakeClient())
+
+    result = asyncio.run(
+        gateway.complete([{"role": "user", "content": "Find notes."}], tools=tools)
+    )
+
+    assert result.content == "Recovered."
+    assert len(calls) == 2
+    assert calls[1]["tools"] == tools
+    assert "search_files" in calls[1]["messages"][-1]["content"]
+
+
+def test_engine_does_not_repeat_gateway_tool_use_retry() -> None:
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    response = httpx.Response(
+        400,
+        json={"error": {"code": "tool_use_failed", "message": "unknown tool"}},
+        request=request,
+    )
+    error = httpx.HTTPStatusError("Bad Request", request=request, response=response)
+    calls = 0
+
+    class FakeClient:
+        class Completions:
+            async def create(self, **kwargs):
+                nonlocal calls
+                calls += 1
+                raise error
+
+        def __init__(self) -> None:
+            self.chat = SimpleNamespace(completions=self.Completions())
+
+    skills = SkillRegistry()
+    skills.register(lambda: "unused", name="available_tool")
+    gateway = LLMGateway(provider="groq", model="test-model", client=FakeClient())
+
+    with pytest.raises(RuntimeError, match="provider request failed"):
+        asyncio.run(AgentEngine(gateway, skills=skills).run("Use a tool."))
+
+    assert calls == 2
 
 
 def test_engine_truncates_and_compacts_tool_outputs() -> None:

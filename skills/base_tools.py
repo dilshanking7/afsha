@@ -150,10 +150,10 @@ def list_dir(path: str = ".") -> list[str]:
 
 @register_skill
 def search_files(query: str, path: str = ".") -> list[str]:
-    """Find files whose names contain a query, recursively under a directory.
+    """Find file names or UTF-8 text contents containing a query.
 
     Args:
-        query: Case-insensitive text to find in file names.
+        query: Case-insensitive text to find in file names or contents.
         path: Workspace-relative or explicit absolute directory to search.
     """
     if not isinstance(query, str) or not query.strip():
@@ -175,10 +175,19 @@ def search_files(query: str, path: str = ".") -> list[str]:
         for filename in filenames:
             candidate = current_path / filename
             if (
-                search_term in filename.casefold()
-                and not candidate.is_symlink()
-                and not _is_protected_path(candidate.resolve())
+                candidate.is_symlink()
+                or not candidate.is_file()
+                or _is_protected_path(candidate.resolve())
             ):
+                continue
+            found = search_term in filename.casefold()
+            if not found:
+                try:
+                    with candidate.open(encoding="utf-8") as file:
+                        found = any(search_term in line.casefold() for line in file)
+                except UnicodeDecodeError:
+                    continue
+            if found:
                 matches.append(candidate.relative_to(target).as_posix())
     return sorted(matches)
 
