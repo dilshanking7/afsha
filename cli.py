@@ -166,7 +166,7 @@ class SlashCompleter(Completer):
             )
 
 
-def _ask_interactive_prompt(skills) -> str:
+async def _ask_interactive_prompt(skills) -> str:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         return Prompt.ask("[green]You[/green]")
     session = PromptSession(
@@ -174,7 +174,7 @@ def _ask_interactive_prompt(skills) -> str:
         complete_while_typing=True,
         complete_style=CompleteStyle.MULTI_COLUMN,
     )
-    return session.prompt("You: ")
+    return await session.prompt_async("You: ")
 
 
 async def _announce_update_if_available() -> None:
@@ -495,7 +495,7 @@ async def _interactive(
                     continue
                 console.print(f"[green]You (voice)[/green] {prompt}")
             else:
-                prompt = _ask_interactive_prompt(agent.skills)
+                prompt = await _ask_interactive_prompt(agent.skills)
             command = prompt.strip()
             lowered = command.lower()
             if lowered in {"exit", "quit"}:

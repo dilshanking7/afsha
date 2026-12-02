@@ -174,6 +174,25 @@ def test_windows_installer_never_keeps_or_advertises_blocked_launcher() -> None:
     assert '--force-reinstall' in installer
 
 
+def test_interactive_prompt_uses_prompt_async(monkeypatch) -> None:
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+
+    class FakeSession:
+        def __init__(self, **kwargs):
+            del kwargs
+
+        async def prompt_async(self, prompt: str) -> str:
+            assert prompt == "You: "
+            return "/help"
+
+    monkeypatch.setattr(cli, "PromptSession", FakeSession)
+
+    answer = asyncio.run(cli._ask_interactive_prompt(SkillRegistry()))
+
+    assert answer == "/help"
+
+
 def test_slash_completer_lists_commands_and_registered_skills() -> None:
     skills = SkillRegistry()
 
