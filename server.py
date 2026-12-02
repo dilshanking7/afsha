@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 from collections.abc import AsyncGenerator
@@ -16,7 +17,9 @@ from pydantic import BaseModel, Field, SecretStr
 
 from core.engine import AgentEngine
 from core.llm_gateway import GatewayError, LLMGateway, PROVIDERS
+from core.memory import MemoryStore
 from core.skill_registry import load_skills, registry
+from core.swarm import AgentSwarm, should_auto_swarm
 from skills.browser_agent import browser_session
 
 WEB_ROOT = Path(__file__).resolve().parent / "web"
@@ -31,7 +34,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
 
 app = FastAPI(
     title="Afsha Developer API",
-    version="0.1.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 _sessions: dict[str, list[dict[str, str]]] = {}
@@ -99,7 +102,17 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
         oldest = next(iter(_sessions))
         _sessions.pop(oldest, None)
         _session_locks.pop(oldest, None)
-    history = _sessions.setdefault(session_id, [])
+    try:
+        memory_store = MemoryStore()
+        history = _sessions.get(session_id)
+        if history is None:
+            history = []
+            _sessions[session_id] = history
+    except (OSError, sqlite3.Error) as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Persistent conversation memory unavailable: {error}",
+        ) from error
     lock = _session_locks.setdefault(session_id, asyncio.Lock())
     provider = (
         LLMGateway._select_provider(None)
@@ -127,13 +140,27 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
         tools_called.append(name)
 
     async with lock:
+        try:
+            history[:] = memory_store.recent_conversation(limit=12)
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Persistent conversation memory unavailable: {error}",
+            ) from error
         await browser_session.set_active(True)
         try:
-            answer = await AgentEngine(gateway).run(
-                prompt,
-                history=history,
-                on_tool_call=report_tool,
-            )
+            if should_auto_swarm(prompt):
+                answer = await AgentSwarm(gateway).run(
+                    prompt,
+                    history=history,
+                    on_tool_call=report_tool,
+                )
+            else:
+                answer = await AgentEngine(gateway).run(
+                    prompt,
+                    history=history,
+                    on_tool_call=report_tool,
+                )
         except (GatewayError, RuntimeError) as error:
             raise HTTPException(status_code=502, detail=str(error)) from error
         finally:
@@ -141,6 +168,13 @@ async def chat(request: ChatRequest) -> dict[str, Any]:
                 await gateway.client.close()
             finally:
                 await browser_session.set_active(False)
+        try:
+            memory_store.archive_exchange(prompt, answer)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Could not archive this conversation: {error}",
+            ) from error
         history.extend(
             [
                 {"role": "user", "content": prompt},

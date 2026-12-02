@@ -6,10 +6,12 @@ import json
 import os
 import re
 import stat
+import ipaddress
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
-_PROVIDERS = {"github", "gemini", "groq", "openrouter", "ollama"}
+_PROVIDERS = {"github", "gemini", "groq", "openrouter", "ollama", "custom"}
 _MAX_KEY_LENGTH = 8_192
 _MAX_MODEL_LENGTH = 200
 _VOICE_PATTERN = re.compile(r"^[a-z0-9-]{2,64}$")
@@ -20,6 +22,36 @@ def user_config_path() -> Path:
     return Path.home() / ".afsha" / "config.json"
 
 
+def validate_custom_base_url(value: str) -> str:
+    """Allow HTTPS endpoints or HTTP loopback endpoints for local model servers."""
+    if not isinstance(value, str) or not value or len(value) > 2_048:
+        raise ValueError("Custom provider URL must be a non-empty URL up to 2,048 characters.")
+    if any(character.isspace() or ord(character) < 32 for character in value):
+        raise ValueError("Custom provider URL cannot contain whitespace or control characters.")
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError as error:
+        raise ValueError("Custom provider URL is malformed.") from error
+    if (
+        not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("Custom provider URL must not contain credentials, query, or fragment data.")
+    local_host = hostname.casefold().rstrip(".") == "localhost"
+    try:
+        local_host = local_host or ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        pass
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and local_host):
+        raise ValueError("Use HTTPS for remote providers; HTTP is allowed only for loopback hosts.")
+    return value.rstrip("/")
+
+
 def load_user_config() -> dict[str, Any]:
     """Load validated global preferences without exposing credential values."""
     path = user_config_path()
@@ -28,7 +60,13 @@ def load_user_config() -> dict[str, Any]:
     try:
         contents = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return {"provider": None, "model": None, "api_keys": {}, "voice": None}
+        return {
+            "provider": None,
+            "model": None,
+            "api_keys": {},
+            "voice": None,
+            "custom_base_url": None,
+        }
     except OSError as error:
         raise RuntimeError(f"Unable to read Afsha user config: {error}") from error
 
@@ -56,6 +94,11 @@ def load_user_config() -> dict[str, Any]:
         not isinstance(voice, str) or not _VOICE_PATTERN.fullmatch(voice)
     ):
         raise ValueError("Afsha user config contains an invalid voice preference.")
+    custom_base_url = raw.get("custom_base_url")
+    if custom_base_url is not None:
+        if not isinstance(custom_base_url, str):
+            raise ValueError("Afsha user config contains an invalid custom provider URL.")
+        custom_base_url = validate_custom_base_url(custom_base_url)
     raw_keys = raw.get("api_keys", {})
     if not isinstance(raw_keys, dict):
         raise ValueError("Afsha user config api_keys must be an object.")
@@ -73,6 +116,7 @@ def load_user_config() -> dict[str, Any]:
         "model": model,
         "api_keys": api_keys,
         "voice": voice,
+        "custom_base_url": custom_base_url,
     }
 
 
@@ -81,6 +125,7 @@ def save_user_config(
     model: str | None,
     api_keys: Mapping[str, str] | None = None,
     voice: str | None = None,
+    custom_base_url: str | None = None,
 ) -> Path:
     """Atomically save preferences and keys with owner-only permissions."""
     if provider not in _PROVIDERS:
@@ -94,6 +139,11 @@ def save_user_config(
         or not _VOICE_PATTERN.fullmatch(preferred_voice)
     ):
         raise ValueError("Voice preference must use a supported preset name.")
+    preferred_custom_base_url = (
+        validate_custom_base_url(custom_base_url)
+        if custom_base_url is not None
+        else config.get("custom_base_url")
+    )
     merged_keys = dict(config["api_keys"])
     for name, value in (api_keys or {}).items():
         if name not in _PROVIDERS:
@@ -110,6 +160,7 @@ def save_user_config(
         "model": model.strip() if model else None,
         "api_keys": merged_keys,
         "voice": preferred_voice,
+        "custom_base_url": preferred_custom_base_url,
     }
 
     path = user_config_path()

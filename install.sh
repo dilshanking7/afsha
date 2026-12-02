@@ -6,6 +6,8 @@ BIN_DIR="${PIPX_BIN_DIR:-$HOME/.local/bin}"
 
 if command -v pipx >/dev/null 2>&1; then
     pipx install --force "$REPOSITORY"
+    PIPX_VENV_DIR="$(pipx environment --value PIPX_LOCAL_VENVS)"
+    AFSHA_PYTHON="$PIPX_VENV_DIR/afsha/bin/python"
     if [[ -z "${PIPX_BIN_DIR:-}" ]]; then
         BIN_DIR="$(pipx environment --value PIPX_BIN_DIR)"
     fi
@@ -20,8 +22,11 @@ else
     "$PYTHON_BIN" -m venv "$VENV_DIR"
     "$VENV_DIR/bin/python" -m pip install --upgrade pip
     "$VENV_DIR/bin/python" -m pip install --upgrade "$REPOSITORY"
+    AFSHA_PYTHON="$VENV_DIR/bin/python"
     ln -sfn "$VENV_DIR/bin/afsha" "$BIN_DIR/afsha"
 fi
+
+"$AFSHA_PYTHON" -m playwright install chromium
 
 if command -v afsha >/dev/null 2>&1; then
     printf 'Afsha installed: %s\n' "$(command -v afsha)"

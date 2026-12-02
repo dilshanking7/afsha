@@ -43,21 +43,43 @@ remain supported and take precedence for provider credentials. Use
 From a cloned repository, run:
 
 ```powershell
-Set-ExecutionPolicy -Scope Process Bypass
 .\install.ps1
 ```
 
 Or download and run the installer:
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/dilshanking7/afsha/main/install.ps1 -OutFile install.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+py -m pip install --user --upgrade pipx
+py -m pipx install "git+https://github.com/dilshanking7/afsha.git"
+$venvs = (py -m pipx environment --value PIPX_LOCAL_VENVS).Trim()
+& (Join-Path $venvs "afsha\Scripts\python.exe") -m playwright install chromium
 ```
 
 The installer installs Afsha through `pipx`, removes pipx's `afsha.exe`
-launcher, and creates an `afsha.cmd` shim in pipx's executable directory. The
-shim invokes Afsha's pipx-managed Python environment directly; open a new
-terminal if the pipx executable directory was newly added to PATH.
+launcher, and creates `afsha.cmd` plus `afsha-repair.cmd` in pipx's executable
+directory. Both wrappers invoke Afsha's pipx-managed Python environment directly,
+so they do not depend on the pipx-generated executable that Windows Device Guard
+may block. Open a new terminal if the executable directory was newly added to
+PATH.
+
+For an existing 0.2.0 installation blocked by Device Guard, run:
+
+> Repair in this order: remove `afsha.exe`, reinstall from the official Git repository,
+> recreate `afsha.cmd`, and then launch `afsha.cmd`. Do not use `afsha.exe` again.
+
+```powershell
+Remove-Item "$env:USERPROFILE\.local\bin\afsha.exe" -Force -ErrorAction SilentlyContinue
+py -m pipx runpip afsha install --upgrade --force-reinstall "git+https://github.com/dilshanking7/afsha.git"
+py -m pipx environment --value PIPX_LOCAL_VENVS
+& "$env:USERPROFILE\.local\bin\afsha.cmd" --help
+```
+
+The safest repair is rerunning `install.ps1` because it recreates the `.cmd`
+wrappers and removes `afsha.exe` again. Do not disable Windows Defender,
+Credential Guard, or Device Guard.
+Afsha is not currently code-signed, so Windows SmartScreen or organization
+App Control may still warn or block it. Do not disable Defender or bypass those
+controls; use a trusted source install or ask the publisher for a signed build.
 
 Relative file paths use the directory Afsha was launched from. Explicit
 absolute paths such as `E:\Projects\notes.txt` and `~/Desktop/notes.txt` are
@@ -67,6 +89,13 @@ supported; operating-system directories, SSH private paths, and
 Interactive startup shows a Rich dashboard with the active provider/model,
 workspace, session ID, voice state, learned-skill count, and categorized tools.
 Use `/help` to see the available commands.
+Typing `/` opens command and skill suggestions; `/` plus Enter lists all loaded
+skills. `/model` opens the active provider's model picker. `/update` checks
+GitHub and, after confirmation, updates Afsha from its official repository.
+`/brain` shows active goals, mood, and plan; `/mood`, `/goal`, `/plan`, and
+`/clear-goals` update private local state. Afsha may use browser automation for
+website work and logged-in public services, but email sends, bookings, payments,
+orders, and purchases require explicit confirmation.
 
 ### Optional voice and desktop support
 
@@ -112,19 +141,50 @@ playwright install chromium
 python cli.py
 ```
 
+The Linux and Windows installer scripts download Chromium automatically. For
+manual installs, run `python -m playwright install chromium` once after
+installing the Python requirements. Afsha can also install a requested Python
+package from PyPI after CLI confirmation; installs are limited to wheel
+packages in Afsha's active Python environment.
+
+Use `afsha.cmd` rather than `afsha.exe` on Windows systems enforced by Device
+Guard. If `/update` is unavailable, the old 0.2.0 process may need `afsha-repair.cmd`
+or `install.ps1` once before `/update` appears.
+
 Set `GROQ_API_KEY`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY` to have Afsha
 auto-select that provider (in that priority order); with no hosted key it uses
-local Ollama. GitHub Models is not auto-selected. Provider and model overrides
-are available with `--provider` and `--model`.
+local Ollama. Install Ollama separately and pull `qwen2.5:0.5b` for a smaller,
+no-API-key setup; local model files still use disk space. Larger or stronger
+models need more storage. Hosted free tiers may still require an account and API
+key. GitHub Models is not auto-selected. Use `/provider` or `/connect` to choose
+a provider, enter a key privately, and optionally save it to the owner-only
+config. `/model` opens the active provider's model picker.
 
-The interactive CLI supports `/skills`, `/memory [QUERY]`, `/models`, `/doctor`,
-and `/swarm <task>`. `/models` fetches the live model IDs available from the
+The interactive CLI supports `/skills`, `/memory [QUERY]`, `/history [QUERY]`,
+`/forget [QUERY|all]`, `/models`, `/doctor`, and `/swarm <task>`. `/models`
+fetches the live model IDs available from the
 active provider; `python cli.py models` does the same. Groq dynamically prefers
 available `openai/gpt-oss-120b` / `openai/gpt-oss-20b`, then Qwen or Llama
 variants; Gemini prefers `gemini-2.5-flash`, and OpenRouter prefers `:free`
 models.
 Tool execution displays progress as tools run. The swarm processes tasks
-through Architect, Coder, and Reviewer roles.
+through Architect, Coder, and Reviewer roles. Clearly broad or multi-step
+coding requests automatically use this workflow; `/swarm` forces it for any
+task.
+
+Afsha archives up to 500 user/assistant exchanges in the ignored,
+workspace-local `.afsha_memory/memory.sqlite3` database and restores the latest
+12 when the CLI starts again. `/history [QUERY]` searches the archive;
+`/forget [QUERY|all]` asks for confirmation before deleting matching exchanges.
+Likely credentials are redacted and tool outputs are not archived. The archive
+is shared only by users who can access that same workspace/database; configure
+OS folder permissions deliberately before sharing it across accounts. To share
+history across accounts using different working directories, set
+`AFSHA_MEMORY_DIR` for each account to the same writable directory inside the
+shared workspace and configure the directory's OS ACL/group permissions.
+Explicit corrections are saved as redacted lessons, while reusable procedures
+are kept as private Markdown notes under `~/.afsha/learned_skills/`; Afsha
+learns from these references but does not rewrite its own source code or model.
 
 Web search defaults to three results, extracted webpage text is limited to
 2,500 characters, and each tool result sent back to the model is limited to
@@ -133,16 +193,17 @@ Web search defaults to three results, extracted webpage text is limited to
 ## Browser automation
 
 The registered browser skills share a persistent Chromium page for navigation,
-clicking, typing, scrolling, and reading pages. Browser automation defaults to
-headless mode; set `AFSHA_BROWSER_HEADLESS=false` before starting Afsha to show
-the browser window on a local desktop. Only public HTTP(S) destinations are
-allowed. Each action saves its latest screenshot and a bounded action history
-under `.afsha_memory/`.
+clicking, typing, scrolling, and reading pages. Browser automation opens visibly
+by default on a local desktop. CI/cloud environments default to headless mode;
+set `AFSHA_BROWSER_HEADLESS=false` to request a visible browser there, which
+requires an available desktop display and never silently falls back to headless.
+Only public HTTP(S) destinations are allowed. Each action saves its latest
+screenshot and a bounded action history under `.afsha_memory/`.
 
 The web console includes a collapsible **Live Browser View** that polls browser
-status and the latest screenshot while an agent request is active. Install the
-Chromium browser binary with `playwright install chromium` after installing the
-Python requirements. On Linux systems missing browser libraries, run
+status and the latest screenshot while an agent request is active. The CLI can
+install Chromium on request after confirmation. On Linux systems missing browser
+libraries, run
 `playwright install-deps chromium` with the required system permissions.
 
 ## Defensive security tools (Kali Linux and Ubuntu)
@@ -205,7 +266,10 @@ appropriate authentication and deployment boundary.
 Add typed skills under `skills/` with `@register_skill`. Project memory lives in
 the ignored `.afsha_memory/` directory. MCP settings belong in the ignored
 `mcp_servers.json`; explicitly enable and trust each reviewed server and
-allowlist its tools before using `/mcp load`.
+allowlist its tools before using `/mcp load`. MCP is Afsha's supported path for
+external tools: review the server and its permissions first, then load only the
+individual tools you need. Afsha does not automatically download and execute
+arbitrary Python skill code.
 
 Run the test suite with:
 

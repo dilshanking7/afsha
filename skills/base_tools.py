@@ -161,6 +161,75 @@ def list_dir(path: str = ".") -> list[str]:
 
 
 @register_skill
+def project_overview(path: str = ".") -> dict[str, object]:
+    """Summarize a project directory with bounded file and Python module information.
+
+    Args:
+        path: Workspace-relative or explicit absolute project directory.
+    """
+    target = _workspace_path(path or ".")
+    if not target.is_dir():
+        raise NotADirectoryError(f"Not a directory: {path or '.'}")
+
+    directories: list[str] = []
+    files: list[str] = []
+    modules: list[dict[str, object]] = []
+    ignored = {".git", ".venv", "node_modules", ".afsha_memory", "__pycache__", "dist", "build"}
+
+    for entry in sorted(target.iterdir(), key=lambda item: item.name.casefold())[:200]:
+        if entry.name in ignored:
+            continue
+        if entry.is_dir():
+            directories.append(entry.name + "/")
+
+    python_files: list[Path] = []
+    for current, dirnames, filenames in os.walk(target, followlinks=False):
+        dirnames[:] = [
+            name for name in dirnames
+            if name not in ignored and not (Path(current) / name).is_symlink()
+        ]
+        for filename in filenames:
+            candidate = Path(current) / filename
+            if filename.endswith(".py"):
+                python_files.append(candidate)
+        if len(python_files) >= 40:
+            break
+
+    for entry in sorted(python_files, key=lambda item: str(item).casefold())[:40]:
+        if entry.is_symlink() or not entry.is_file() or _is_protected_path(entry.resolve()):
+            continue
+        try:
+            lines = entry.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        symbols: list[str] = []
+        imports: list[str] = []
+        for line in lines[:500]:
+            stripped = line.strip()
+            if stripped.startswith(("import ", "from ")):
+                imports.append(stripped[:160])
+            elif re.match(r"^(?:async def|def|class) [A-Za-z_]", stripped):
+                symbols.append(stripped[:160])
+        modules.append(
+            {
+                "path": entry.relative_to(target).as_posix(),
+                "imports": imports[:12],
+                "symbols": symbols[:20],
+            }
+        )
+
+    for entry in sorted(target.iterdir(), key=lambda item: item.name.casefold())[:200]:
+        if entry.name not in ignored and entry.is_file():
+            files.append(entry.name)
+    return {
+        "root": str(target),
+        "directories": directories,
+        "files": files,
+        "python_modules": modules,
+    }
+
+
+@register_skill
 def search_files(query: str, path: str = ".") -> list[str]:
     """Find file names or UTF-8 text contents containing a query.
 
@@ -170,7 +239,7 @@ def search_files(query: str, path: str = ".") -> list[str]:
     """
     if not isinstance(query, str) or not query.strip():
         raise ValueError("Query must be a non-empty string.")
-    target = _workspace_path(path)
+    target = _workspace_path(path or ".")
     if not target.is_dir():
         raise NotADirectoryError(f"Not a directory: {path}")
 

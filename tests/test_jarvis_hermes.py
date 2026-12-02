@@ -62,6 +62,41 @@ def test_voice_microphone_dependency_failure_is_clear(
         voice_module.VoiceEngine._record_wav(5)
 
 
+def test_browser_submission_and_enter_prompt_for_cli_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompts: list[str] = []
+
+    def approve(prompt: str, default: bool = False) -> bool:
+        assert default is False
+        prompts.append(prompt)
+        return True
+
+    monkeypatch.setattr(cli.Confirm, "ask", approve)
+
+    assert cli._tool_approval(
+        "browser_submit_form",
+        {"selector_or_text": "Register"},
+    )
+    assert cli._tool_approval(
+        "browser_type",
+        {"selector_or_text": "Search", "press_enter": True},
+    )
+    assert cli._tool_approval(
+        "install_python_package",
+        {"package_spec": "requests>=2"},
+    )
+    assert cli._tool_approval("install_chromium", {})
+    assert cli._tool_approval(
+        "browser_click",
+        {"selector_or_text": "Send"},
+    )
+    assert "Register" in prompts[0]
+    assert "Search" in prompts[1]
+    assert "requests>=2" in prompts[2]
+    assert "Chromium" in prompts[3]
+
+
 def test_edge_tts_uses_native_windows_playback_when_pygame_is_missing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -161,6 +196,7 @@ def test_cli_voice_controls_list_presets_and_toggle_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AFSHA_MEMORY_DIR", str(tmp_path / "memory"))
     output = Console(record=True, width=120, color_system=None)
     monkeypatch.setattr(cli, "console", output)
 

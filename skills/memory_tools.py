@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from core.memory import recall_memory as _recall_memory
-from core.memory import save_memory as _save_memory
+from core.memory import (
+    MemoryStore,
+    recall_memory as _recall_memory,
+    save_memory as _save_memory,
+)
 from core.skill_registry import register_skill
 
 
@@ -32,3 +35,14 @@ def recall_memory(
         limit: Maximum number of results, from 1 through 50.
     """
     return _recall_memory(query=query, category=category, limit=limit)
+
+
+@register_skill
+def search_history(query: str, limit: int = 5) -> list[dict[str, str | int]]:
+    """Search earlier archived conversations in the active workspace.
+
+    Args:
+        query: Keywords from an earlier request or answer to find.
+        limit: Maximum number of matching exchanges, from 1 through 50.
+    """
+    return MemoryStore().search_conversation_history(query=query, limit=limit)

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable
+import re
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 from core.engine import AgentEngine
@@ -16,6 +17,8 @@ ROLE_PROMPTS = {
         "testable implementation plan with risks and acceptance criteria. Do not edit files. "
         "Always reply naturally in the exact language and tone the user uses (e.g., if the "
         "user writes in Hinglish, Hindi, or English, respond in that same language). "
+        "If the user writes Hinglish in the Latin alphabet, reply strictly in clean, natural "
+        "Roman Hinglish; never use Devanagari unless the user uses Devanagari. "
         "Access paths outside the active project only when the user directly requests them."
     ),
     "Coder": (
@@ -23,6 +26,8 @@ ROLE_PROMPTS = {
         "plan. Use available tools for repository work and tests; report what you actually did. "
         "Always reply naturally in the exact language and tone the user uses (e.g., if the "
         "user writes in Hinglish, Hindi, or English, respond in that same language). "
+        "If the user writes Hinglish in the Latin alphabet, reply strictly in clean, natural "
+        "Roman Hinglish; never use Devanagari unless the user uses Devanagari. "
         "Access paths outside the active project only when the user directly requests them."
     ),
     "Reviewer": (
@@ -30,10 +35,28 @@ ROLE_PROMPTS = {
         "available tools. Fix clear defects if needed, then give a concise but detailed "
         "summary of changes and verification. Always reply naturally in the exact language "
         "and tone the user uses (e.g., if the user writes in Hinglish, Hindi, or English, "
-        "respond in that same language). Access paths outside the active project only "
+        "respond in that same language). "
+        "If the user writes Hinglish in the Latin alphabet, reply strictly in clean, natural "
+        "Roman Hinglish; never use Devanagari unless the user uses Devanagari. "
+        "Access paths outside the active project only "
         "when the user directly requests them."
     ),
 }
+_CODING_ACTIONS = re.compile(
+    r"\b(?:implement|refactor|debug|fix|add|create|build|write|review|design)\w*\b",
+    re.IGNORECASE,
+)
+_COMPLEX_SCOPE = re.compile(
+    r"\b(?:feature|architecture|end[\s-]+to[\s-]+end|multiple|several|across|"
+    r"integration|workflow|tests?|test suite|also|aur)\b",
+    re.IGNORECASE,
+)
+
+
+def should_auto_swarm(task: str) -> bool:
+    """Return whether a coding request is clearly multi-step or broad in scope."""
+    actions = _CODING_ACTIONS.findall(task)
+    return len(actions) >= 2 or bool(actions and _COMPLEX_SCOPE.search(task))
 
 
 class AgentSwarm:
@@ -57,6 +80,7 @@ class AgentSwarm:
             [str, dict[str, Any]],
             Awaitable[bool] | bool,
         ] | None = None,
+        history: Sequence[Mapping[str, str]] | None = None,
     ) -> str:
         if not task.strip():
             raise ValueError("Swarm task cannot be empty.")
@@ -77,6 +101,7 @@ class AgentSwarm:
             results[role] = await agent.run(
                 prompt,
                 system_prompt=instructions,
+                history=history,
                 on_tool_call=on_tool_call,
                 on_tool_error=on_tool_error,
                 on_tool_approval=on_tool_approval,

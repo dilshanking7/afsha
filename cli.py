@@ -5,10 +5,15 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+import sys
 import uuid
 from typing import Optional
 
+import httpx
 import typer
+from prompt_toolkit import PromptSession
+from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.shortcuts import CompleteStyle
 from rich import box
 from rich.columns import Columns
 from rich.console import Console, Group
@@ -17,6 +22,13 @@ from rich.prompt import Confirm, Prompt
 from rich.table import Table
 from rich.text import Text
 
+from core.brain import (
+    add_goal,
+    clear_goals,
+    load_brain_state,
+    set_mood,
+    set_plan,
+)
 from core.engine import AgentEngine
 from core.lessons import is_user_correction, record_lesson
 from core.llm_gateway import (
@@ -25,7 +37,7 @@ from core.llm_gateway import (
     PROVIDERS,
     diagnose_providers,
 )
-from core.memory import recall_memory
+from core.memory import MemoryStore, recall_memory
 from core.skill_learner import list_learned_skills
 from core.security_scope import (
     configure_security_scope,
@@ -34,20 +46,22 @@ from core.security_scope import (
     security_scope_status,
 )
 from core.skill_registry import load_skills, registry
-from core.swarm import AgentSwarm
+from core.swarm import AgentSwarm, should_auto_swarm
+from core.update import check_for_update, install_afsha_update
 from core.user_config import (
     load_user_config,
     provider_api_key,
     save_user_config,
     user_config_path,
     validate_api_key,
+    validate_custom_base_url,
 )
 from core.voice import VoiceEngine, VoiceUnavailableError
 from skills.mcp_bridge import MCPBridge
 
 app = typer.Typer(help="Afsha — modular AI agent.", no_args_is_help=False)
 console = Console()
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 _BANNER_GLYPHS = {
     "A": (" # ", "# #", "###", "# #", "# #"),
     "E": ("###", "#  ", "## ", "#  ", "###"),
@@ -87,14 +101,104 @@ _DESKTOP_TOOLS = {
     "manage_window",
     "desktop_type_or_shortcut",
 }
+_SLASH_COMMANDS = (
+    "/help",
+    "/provider",
+    "/model",
+    "/auto",
+    "/skills",
+    "/brain",
+    "/mood",
+    "/goal",
+    "/plan",
+    "/clear-goals",
+    "/memory",
+    "/history",
+    "/forget",
+    "/models",
+    "/update",
+    "/connect",
+    "/doctor",
+    "/config",
+    "/voice",
+    "/listen",
+    "/learned",
+    "/debug",
+    "/swarm",
+)
+
+
+class SlashCompleter(Completer):
+    """Suggest slash commands and registered skills while typing."""
+
+    def __init__(self, skills) -> None:
+        self.skills = skills
+
+    def get_completions(self, document, complete_event):
+        del complete_event
+        text = document.text_before_cursor
+        if not text.startswith("/"):
+            return
+        if text == "/":
+            candidates = [(command, "Afsha command") for command in _SLASH_COMMANDS]
+            candidates.extend(
+                (f"/skill {skill.name}", skill.description)
+                for skill in self.skills
+            )
+        elif text.startswith("/skill "):
+            prefix = text[len("/skill ") :].casefold()
+            candidates = [
+                (f"/skill {skill.name}", skill.description)
+                for skill in self.skills
+                if skill.name.casefold().startswith(prefix)
+            ]
+        else:
+            candidates = [
+                (command, "Afsha command")
+                for command in _SLASH_COMMANDS
+                if command.startswith(text.casefold())
+            ]
+        for value, description in candidates:
+            yield Completion(
+                value,
+                start_position=-len(text),
+                display_meta=description,
+            )
+
+
+def _ask_interactive_prompt(skills) -> str:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return Prompt.ask("[green]You[/green]")
+    session = PromptSession(
+        completer=SlashCompleter(skills),
+        complete_while_typing=True,
+        complete_style=CompleteStyle.MULTI_COLUMN,
+    )
+    return session.prompt("You: ")
+
+
+async def _announce_update_if_available() -> None:
+    latest = await check_for_update(APP_VERSION)
+    if latest:
+        console.print(
+            f"[yellow]Afsha update {latest} is available. Type /update to install it.[/yellow]"
+        )
 
 
 def _engine(
     provider: str | None = None,
     model: str | None = None,
     api_key: str | None = None,
+    base_url: str | None = None,
 ) -> AgentEngine:
-    return AgentEngine(LLMGateway(api_key=api_key, model=model, provider=provider))
+    return AgentEngine(
+        LLMGateway(
+            api_key=api_key,
+            model=model,
+            provider=provider,
+            base_url=base_url,
+        )
+    )
 
 
 @app.callback(invoke_without_command=True)
@@ -135,9 +239,12 @@ def _first_run_setup() -> None:
     console.print("[bold cyan]Afsha first-run setup[/bold cyan]")
     config = load_user_config()
     detected = LLMGateway._select_provider(None)
+    provider_choices = [name for name in PROVIDERS if name != "custom"]
+    if detected not in provider_choices:
+        detected = "ollama"
     provider = Prompt.ask(
         "Default provider",
-        choices=list(PROVIDERS),
+        choices=provider_choices,
         default=detected,
     )
     saved_key = provider_api_key(provider, config)
@@ -362,9 +469,21 @@ async def _interactive(
         voice_enabled=voice_enabled,
         voice_name=voice_engine.voice_name,
     )
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        await _announce_update_if_available()
     last_prompt: str | None = None
     last_response: str | None = None
-    conversation_history: list[dict[str, str]] = []
+    try:
+        conversation_store: MemoryStore | None = MemoryStore()
+        conversation_history = conversation_store.recent_conversation(
+            limit=_MAX_CONVERSATION_TURNS
+        )
+    except (OSError, sqlite3.Error) as error:
+        conversation_store = None
+        conversation_history = []
+        console.print(f"[yellow]Persistent conversation memory unavailable: {error}[/yellow]")
+    if conversation_history:
+        console.print("[dim]Restored recent conversation context from this workspace.[/dim]")
     while True:
         try:
             if voice_mode:
@@ -376,19 +495,27 @@ async def _interactive(
                     continue
                 console.print(f"[green]You (voice)[/green] {prompt}")
             else:
-                prompt = Prompt.ask("[green]You[/green]")
+                prompt = _ask_interactive_prompt(agent.skills)
             command = prompt.strip()
             lowered = command.lower()
             if lowered in {"exit", "quit"}:
                 break
             if lowered in {"help", "/help"}:
                 console.print(
-                    "[cyan]/provider NAME[/cyan] switch provider; "
-                    "[cyan]/model NAME[/cyan] select a model; "
+                    "[cyan]/provider NAME[/cyan] or [cyan]/connect[/cyan] choose a provider; "
+                    "[cyan]/model[/cyan] open the live model picker; "
                     "[cyan]/auto[/cyan] restore routing; "
                     "[cyan]/skills[/cyan] list tools; "
+                    "[cyan]/brain[/cyan] show goals, mood, and plan; "
+                    "[cyan]/mood NAME[/cyan] set interaction tone; "
+                    "[cyan]/goal TEXT[/cyan] add an active objective; "
+                    "[cyan]/plan A | B | C[/cyan] save a bounded plan; "
+                    "[cyan]/clear-goals[/cyan] clear goals and plan; "
                     "[cyan]/memory [QUERY][/cyan] recall memories; "
+                    "[cyan]/history [QUERY][/cyan] search archived chats; "
+                    "[cyan]/forget [QUERY|all][/cyan] delete archived chats; "
                     "[cyan]/models[/cyan] list live models for the active provider; "
+                    "[cyan]/update[/cyan] check and install an official Afsha update; "
                     "[cyan]/mcp load[/cyan] load trusted MCP tools; "
                     "[cyan]/voice on|off|list|select NAME[/cyan] control speech; "
                     "[cyan]/listen[/cyan] record and transcribe a voice prompt; "
@@ -400,6 +527,11 @@ async def _interactive(
                     "[cyan]/debug on|off|toggle[/cyan] show gateway request diagnostics; "
                     "[cyan]/swarm TASK[/cyan] run architect/coder/reviewer."
                 )
+                continue
+            if lowered == "/":
+                console.print("Slash commands and skills:")
+                _print_skills()
+                console.print("Use Tab or the suggestion menu to complete a command.")
                 continue
             if lowered.startswith("/voice"):
                 _, _, selection = command.partition(" ")
@@ -469,6 +601,57 @@ async def _interactive(
             if lowered == "/skills":
                 _print_skills()
                 continue
+            if lowered == "/brain":
+                state = load_brain_state()
+                console.print(
+                    f"[cyan]Mood[/cyan]: {state['mood']}\n"
+                    f"[cyan]Goals[/cyan]: {len(state['goals'])}\n"
+                    f"[cyan]Plan steps[/cyan]: {len(state['plan'])}"
+                )
+                if state["goals"]:
+                    console.print("Goals:\n- " + "\n- ".join(state["goals"][:20]))
+                if state["plan"]:
+                    console.print("Plan:\n- " + "\n- ".join(state["plan"][:40]))
+                continue
+            if lowered.startswith("/mood"):
+                mood = command.partition(" ")[2].strip()
+                if not mood:
+                    console.print("Usage: /mood <calm|happy|focused|tired|neutral|custom text>")
+                    continue
+                state = set_mood(mood)
+                console.print(f"Mood set to [cyan]{state['mood']}[/cyan].")
+                continue
+            if lowered.startswith("/goal"):
+                goal = command.partition(" ")[2].strip()
+                if not goal:
+                    console.print("Usage: /goal <active objective>")
+                    continue
+                state = add_goal(goal)
+                console.print(f"Goal added. {len(state['goals'])} active goal(s).")
+                continue
+            if lowered.startswith("/plan"):
+                plan_text = command.partition(" ")[2].strip()
+                if not plan_text:
+                    console.print("Usage: /plan <step 1> | <step 2> | <step 3>")
+                    continue
+                steps = [step.strip() for step in plan_text.split("|") if step.strip()]
+                state = set_plan(steps)
+                console.print(f"Plan saved with {len(state['plan'])} step(s).")
+                continue
+            if lowered == "/clear-goals":
+                clear_goals()
+                console.print("Active goals and plan cleared.")
+                continue
+            if lowered.startswith("/skill "):
+                skill_name = command.partition(" ")[2].strip()
+                try:
+                    skill = agent.skills.get(skill_name)
+                except KeyError:
+                    console.print(f"[yellow]Unknown skill: {skill_name}[/yellow]")
+                else:
+                    console.print(f"[cyan]{skill.name}[/cyan] — {skill.description}")
+                    console.print(skill.parameters)
+                continue
             if lowered == "/learned":
                 _print_learned_skills()
                 continue
@@ -476,8 +659,60 @@ async def _interactive(
                 query = command.partition(" ")[2].strip()
                 _print_memories(query)
                 continue
+            if lowered == "/history" or lowered.startswith("/history "):
+                query = command.partition(" ")[2].strip()
+                if conversation_store is None:
+                    console.print("[yellow]Conversation memory is unavailable.[/yellow]")
+                else:
+                    _print_history(query, conversation_store)
+                continue
+            if lowered == "/forget" or lowered.startswith("/forget "):
+                query = command.partition(" ")[2].strip()
+                if conversation_store is None:
+                    console.print("[yellow]Conversation memory is unavailable.[/yellow]")
+                    continue
+                deleting_all = not query or query.casefold() == "all"
+                description = (
+                    "all archived conversation history"
+                    if deleting_all
+                    else f"archived conversations matching {query!r}"
+                )
+                if not Confirm.ask(f"Delete {description}?", default=False):
+                    console.print("Conversation deletion cancelled.")
+                    continue
+                deleted = conversation_store.forget_conversation_history(
+                    None if deleting_all else query
+                )
+                conversation_history = conversation_store.recent_conversation(
+                    limit=_MAX_CONVERSATION_TURNS
+                )
+                last_prompt = None
+                last_response = None
+                console.print(f"Deleted {deleted} archived exchange(s).")
+                continue
             if lowered == "/doctor":
                 await _print_doctor()
+                continue
+            if lowered == "/update":
+                latest = await check_for_update(APP_VERSION)
+                if latest:
+                    console.print(f"Official Afsha release {latest} is available.")
+                else:
+                    console.print(
+                        "No newer tagged release was confirmed; the updater can still "
+                        "refresh Afsha from its official GitHub source."
+                    )
+                if not Confirm.ask("Update Afsha now?", default=False):
+                    console.print("Afsha update cancelled.")
+                    continue
+                console.print("Updating Afsha from the official GitHub repository...")
+                try:
+                    output = install_afsha_update(confirmed=True)
+                except (OSError, RuntimeError, TimeoutError) as error:
+                    console.print(f"[red]Afsha update failed: {error}[/red]")
+                else:
+                    console.print(output)
+                    console.print("Restart Afsha to load the updated version.")
                 continue
             if lowered == "/config":
                 _print_config_status()
@@ -532,9 +767,11 @@ async def _interactive(
                 if not task:
                     console.print("Usage: /swarm <task>")
                     continue
+                _refresh_conversation_history(conversation_store, conversation_history)
                 swarm = AgentSwarm(agent.gateway, agent.skills)
                 result = await swarm.run(
                     task,
+                    history=conversation_history,
                     on_tool_call=_tool_progress,
                     on_tool_error=_tool_warning,
                     on_tool_approval=_tool_approval,
@@ -543,6 +780,14 @@ async def _interactive(
                     ),
                 )
                 console.print(f"[bold magenta]Swarm result[/bold magenta] {result}")
+                _archive_conversation_exchange(
+                    conversation_store,
+                    conversation_history,
+                    task,
+                    result,
+                )
+                last_prompt = task
+                last_response = result
                 continue
             if lowered == "/auto":
                 agent.gateway.model = None
@@ -559,8 +804,11 @@ async def _interactive(
                     f"Automatic routing enabled for [cyan]{agent.gateway.provider}[/cyan]."
                 )
                 continue
-            if lowered.startswith("/model "):
-                agent.gateway.model = command.partition(" ")[2].strip() or None
+            if lowered == "/model" or lowered.startswith("/model "):
+                requested_model = command.partition(" ")[2].strip()
+                agent.gateway.model = (
+                    requested_model or await _choose_model(agent.gateway)
+                )
                 model = (
                     agent.gateway.model
                     if agent.gateway.model
@@ -580,14 +828,78 @@ async def _interactive(
                     else f"Model set to [cyan]{agent.gateway.model}[/cyan]."
                 )
                 continue
-            if lowered.startswith("/provider"):
+            if (
+                lowered == "/provider"
+                or lowered.startswith("/provider ")
+                or lowered == "/connect"
+                or lowered.startswith("/connect ")
+            ):
                 requested = command.partition(" ")[2].strip().lower()
                 if not requested:
+                    _print_provider_menu()
                     requested = Prompt.ask(
-                        "Provider", choices=list(PROVIDERS), default=agent.gateway.provider
+                        "Provider",
+                        choices=list(PROVIDERS),
+                        default=agent.gateway.provider,
                     )
+                provider_config = PROVIDERS.get(requested)
+                if provider_config is None:
+                    console.print(
+                        f"[red]Unknown provider {requested!r}. "
+                        f"Choose from: {', '.join(PROVIDERS)}.[/red]"
+                    )
+                    continue
+                provider_key = None
+                custom_base_url = None
+                key_names = provider_config.key_envs or (
+                    (provider_config.key_env,) if provider_config.key_env else ()
+                )
+                configured_key = any(os.getenv(name) for name in key_names) or bool(
+                    provider_api_key(requested)
+                )
+                if requested == "custom":
+                    saved_endpoint = load_user_config().get("custom_base_url")
+                    entered_endpoint = Prompt.ask(
+                        "OpenAI-compatible base URL (HTTPS or local HTTP)",
+                        default=saved_endpoint or "http://localhost:11434/v1",
+                    )
+                    try:
+                        custom_base_url = validate_custom_base_url(entered_endpoint)
+                    except ValueError as error:
+                        console.print(f"[red]{error}[/red]")
+                        continue
+                    if not configured_key:
+                        entered_key = Prompt.ask(
+                            "API key (hidden; optional for local servers)",
+                            password=True,
+                            default="",
+                        )
+                        if entered_key.strip():
+                            try:
+                                provider_key = validate_api_key(entered_key)
+                            except ValueError as error:
+                                console.print(f"[red]{error}[/red]")
+                                continue
+                if not provider_config.local and not configured_key:
+                    entered_key = Prompt.ask(
+                        f"{requested} API key (hidden; Enter cancels)",
+                        password=True,
+                        default="",
+                    )
+                    if not entered_key.strip():
+                        console.print("Provider connection cancelled; no key was saved.")
+                        continue
+                    try:
+                        provider_key = validate_api_key(entered_key)
+                    except ValueError as error:
+                        console.print(f"[red]{error}[/red]")
+                        continue
                 try:
-                    agent = _engine(provider=requested)
+                    agent = _engine(
+                        provider=requested,
+                        api_key=provider_key,
+                        base_url=custom_base_url,
+                    )
                 except (RuntimeError, ValueError) as error:
                     console.print(f"[red]{error}[/red]")
                     continue
@@ -604,6 +916,11 @@ async def _interactive(
                     voice_enabled=voice_enabled,
                     voice_name=voice_engine.voice_name,
                 )
+                if (provider_key or custom_base_url) and Confirm.ask(
+                    "Save this provider connection in Afsha's private local config?",
+                    default=True,
+                ):
+                    _save_current_config(agent)
                 console.print(
                     f"Switched to [cyan]{agent.gateway.provider}[/cyan] "
                     f"({model})."
@@ -619,21 +936,36 @@ async def _interactive(
                     console.print("[dim]Correction saved to the learning journal.[/dim]")
                 except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
                     console.print(f"[yellow]Could not save correction: {error}[/yellow]")
-            response = await agent.run(
-                prompt,
-                history=conversation_history,
-                on_tool_call=_tool_progress,
-                on_tool_error=_tool_warning,
-                on_tool_approval=_tool_approval,
-            )
-            console.print(f"[bold magenta]Afsha[/bold magenta] {response}")
-            conversation_history.extend(
-                (
-                    {"role": "user", "content": prompt},
-                    {"role": "assistant", "content": response},
+            _refresh_conversation_history(conversation_store, conversation_history)
+            if should_auto_swarm(prompt):
+                console.print(
+                    "[dim]Running the plan → code → review workflow for this complex task.[/dim]"
                 )
+                response = await AgentSwarm(agent.gateway, agent.skills).run(
+                    prompt,
+                    history=conversation_history,
+                    on_tool_call=_tool_progress,
+                    on_tool_error=_tool_warning,
+                    on_role_start=lambda role: console.print(
+                        f"[bold blue]Swarm role: {role}[/bold blue]"
+                    ),
+                    on_tool_approval=_tool_approval,
+                )
+            else:
+                response = await agent.run(
+                    prompt,
+                    history=conversation_history,
+                    on_tool_call=_tool_progress,
+                    on_tool_error=_tool_warning,
+                    on_tool_approval=_tool_approval,
+                )
+            console.print(f"[bold magenta]Afsha[/bold magenta] {response}")
+            _archive_conversation_exchange(
+                conversation_store,
+                conversation_history,
+                prompt,
+                response,
             )
-            del conversation_history[:-2 * _MAX_CONVERSATION_TURNS]
             last_prompt = prompt
             last_response = response
             if voice_enabled:
@@ -677,12 +1009,70 @@ def _tool_progress(name: str, arguments: dict[str, object]) -> None:
     )
 
 
+def _archive_conversation_exchange(
+    store: MemoryStore | None,
+    history: list[dict[str, str]],
+    user_message: str,
+    assistant_message: str,
+) -> None:
+    history.extend(
+        (
+            {"role": "user", "content": user_message},
+            {"role": "assistant", "content": assistant_message},
+        )
+    )
+    del history[:-2 * _MAX_CONVERSATION_TURNS]
+    if store is None:
+        return
+    try:
+        store.archive_exchange(user_message, assistant_message)
+    except (OSError, sqlite3.Error, ValueError) as error:
+        console.print(f"[yellow]Could not archive this conversation: {error}[/yellow]")
+
+
+def _refresh_conversation_history(
+    store: MemoryStore | None,
+    history: list[dict[str, str]],
+) -> None:
+    if store is None:
+        return
+    try:
+        history[:] = store.recent_conversation(limit=_MAX_CONVERSATION_TURNS)
+    except (OSError, sqlite3.Error) as error:
+        console.print(f"[yellow]Could not refresh conversation history: {error}[/yellow]")
+
+
+def _looks_sensitive_browser_action_for_cli(arguments: dict[str, object]) -> bool:
+    value = str(arguments.get("selector_or_text", "")).casefold()
+    return any(
+        word in value
+        for word in (
+            "send", "book", "reserve", "purchase", "buy", "pay", "checkout",
+            "place order", "confirm booking", "confirm purchase", "register", "submit",
+        )
+    )
+
+
 def _tool_approval(name: str, arguments: dict[str, object]) -> bool:
     if name == "desktop_type_or_shortcut":
         action = "typing text into" if arguments.get("text") else "sending keys to"
         prompt = f"Approve {action} the active desktop window?"
     elif name == "manage_window" and arguments.get("action") == "close":
         prompt = "Approve closing the selected desktop window?"
+    elif name == "browser_click" and _looks_sensitive_browser_action_for_cli(arguments):
+        target = str(arguments.get("selector_or_text", "the selected page action"))
+        prompt = f"Approve sensitive browser action {target!r}? It may send, pay, book, or confirm."
+    elif name == "browser_submit_form":
+        target = str(arguments.get("selector_or_text", "the selected form"))
+        prompt = f"Approve submitting the browser form using {target!r}?"
+    elif name == "browser_type" and arguments.get("press_enter") is True:
+        target = str(arguments.get("selector_or_text", "the selected field"))
+        prompt = f"Approve pressing Enter in browser field {target!r}?"
+    elif name == "install_python_package":
+        package = str(arguments.get("package_spec", "the requested package"))
+        prompt = f"Approve installing Python package {package!r} from PyPI in Afsha's environment?"
+    elif name == "install_chromium":
+        prompt = "Approve downloading Playwright Chromium for Afsha?"
     else:
         return False
     return Confirm.ask(prompt, default=False)
@@ -698,6 +1088,49 @@ def _tool_warning(name: str, error: str) -> None:
         markup=False,
         style="yellow",
     )
+
+
+def _print_provider_menu() -> None:
+    descriptions = {
+        "github": "GitHub Models; token required",
+        "gemini": "Google Gemini; API key required",
+        "groq": "Groq hosted inference; API key required",
+        "openrouter": "Hosted models, including free-tier models; API key required",
+        "ollama": "Local and key-free; requires Ollama and model storage",
+    }
+    table = Table(title="Connect an AI provider")
+    table.add_column("Provider", style="cyan")
+    table.add_column("Setup")
+    for name in PROVIDERS:
+        table.add_row(name, descriptions.get(name, "OpenAI-compatible provider"))
+    console.print(table)
+
+
+async def _choose_model(gateway) -> str | None:
+    try:
+        models = await gateway.list_models()
+    except GatewayError as error:
+        console.print(f"[yellow]Could not load live models: {error}[/yellow]")
+        models = []
+    choices = sorted(set(models))
+    if not choices:
+        choices = sorted(
+            {
+                gateway.router.fast_model,
+                gateway.router.heavy_model,
+            }
+        )
+        console.print("Showing configured defaults because the provider catalog is unavailable.")
+    choices = ["auto", *choices]
+    table = Table(title=f"Models for {gateway.provider}")
+    table.add_column("#", style="dim")
+    table.add_column("Model", style="cyan")
+    for index, choice in enumerate(choices, start=1):
+        table.add_row(str(index), choice)
+    console.print(table)
+    current = gateway.model if gateway.model in choices else "auto"
+    selected = Prompt.ask("Choose model", choices=choices, default=current)
+    return None if selected == "auto" else selected
 
 
 @app.command("skills")
@@ -746,6 +1179,21 @@ def _print_memories(query: str = "") -> None:
         )
 
 
+def _print_history(query: str = "", store: MemoryStore | None = None) -> None:
+    history = (store or MemoryStore()).search_conversation_history(query=query, limit=10)
+    if not history:
+        console.print("No matching archived conversations.")
+        return
+    for exchange in history:
+        console.print(
+            Text(
+                f"#{exchange['id']} · {exchange['created_at']}\n"
+                f"You: {exchange['user_message']}\n"
+                f"Afsha: {exchange['assistant_message']}"
+            )
+        )
+
+
 def _print_security_status() -> None:
     status = security_scope_status()
     if not status["active"]:
@@ -773,15 +1221,21 @@ def _print_config_status() -> None:
 
 
 def _save_current_config(agent: AgentEngine) -> None:
+    provider = agent.gateway.provider
     api_keys = (
-        {agent.gateway.provider: agent.gateway.api_key}
-        if agent.gateway.api_key and not PROVIDERS[agent.gateway.provider].local
+        {provider: agent.gateway.api_key}
+        if agent.gateway.api_key
+        and (
+            not PROVIDERS[provider].local
+            or (provider == "custom" and agent.gateway.api_key != "ollama")
+        )
         else None
     )
     path = save_user_config(
-        agent.gateway.provider,
+        provider,
         agent.gateway.model,
         api_keys,
+        custom_base_url=(agent.gateway.base_url if provider == "custom" else None),
     )
     console.print(f"Provider preferences saved securely to {path}.")
 
@@ -820,6 +1274,42 @@ async def _print_models(gateway: LLMGateway) -> None:
         return
     for model in models:
         console.print(f"[cyan]{model}[/cyan]")
+
+
+@app.command("update")
+def update_afsha(
+    confirm: bool = typer.Option(
+        False,
+        "--confirm",
+        help="Confirm replacement of Afsha with the official repository version.",
+    ),
+) -> None:
+    """Check and install the official Afsha update."""
+
+    async def check() -> str | None:
+        return await check_for_update(APP_VERSION)
+
+    try:
+        latest = asyncio.run(check())
+    except (OSError, RuntimeError, httpx.HTTPError):
+        latest = None
+
+    if latest:
+        console.print(f"Official Afsha release {latest} is available.")
+    else:
+        console.print("No newer tagged/revision update was confirmed; update can still refresh the official source.")
+
+    if not confirm and not Confirm.ask("Update Afsha now?", default=False):
+        console.print("Afsha update cancelled.")
+        return
+
+    try:
+        output = install_afsha_update(confirmed=True)
+    except (OSError, RuntimeError, TimeoutError) as error:
+        console.print(f"[red]Afsha update failed: {error}[/red]")
+        raise typer.Exit(1) from error
+    console.print(output)
+    console.print("Restart Afsha to load the updated version.")
 
 
 @app.command("models")

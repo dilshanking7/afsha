@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 import cli
 from core.engine import AgentEngine, DEFAULT_SYSTEM_PROMPT
 from core.llm_gateway import GatewayError, LLMGateway, ModelRouter
+from core.memory import MemoryStore
 from core.skill_registry import SkillRegistry, registry
 from core.swarm import ROLE_PROMPTS
 import skills.base_tools as base_tools
@@ -41,6 +42,7 @@ def test_current_provider_model_defaults(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.delenv("AFSHA_FAST_MODEL", raising=False)
     monkeypatch.delenv("AFSHA_HEAVY_MODEL", raising=False)
     expected_models = {
+        "ollama": ("qwen2.5:0.5b", "qwen2.5:1.5b"),
         "groq": ("openai/gpt-oss-20b", "openai/gpt-oss-120b"),
         "gemini": ("gemini-2.5-flash", "gemini-2.5-flash"),
         "openrouter": (
@@ -362,6 +364,25 @@ def test_engine_does_not_raise_for_content_returned_by_the_gateway() -> None:
     assert answer == "Afsha OK"
 
 
+def test_project_overview_uses_bounded_workspace_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("import asyncio\n\nclass Agent:\n    pass\n\ndef run():\n    return True\n", encoding="utf-8")
+
+    from skills.base_tools import project_overview
+
+    overview = project_overview()
+
+    assert overview["directories"] == ["src/"]
+    assert overview["python_modules"] == [
+        {
+            "path": "src/app.py",
+            "imports": ["import asyncio"],
+            "symbols": ["class Agent:", "def run():"],
+        }
+    ]
+
+
 def test_gateway_explicitly_sends_tool_schemas_and_auto_choice() -> None:
     class FakeClient:
         def __init__(self) -> None:
@@ -442,6 +463,82 @@ def test_gateway_and_engine_return_arithmetic_completion_content() -> None:
     assert "Model: openai/gpt-4o-mini" in debug_output[0]
     assert "Raw HTTP response:" in debug_output[0]
     assert raw_body in debug_output[0]
+
+
+def test_engine_stops_repeated_identical_tool_calls() -> None:
+    class FakeGateway:
+        def __init__(self) -> None:
+            self.requests = 0
+
+        async def complete(self, messages, tools=None):
+            del messages, tools
+            self.requests += 1
+            if self.requests <= 4:
+                return {
+                    "choices": [{
+                        "message": {
+                            "content": None,
+                            "tool_calls": [{
+                                "id": str(self.requests),
+                                "type": "function",
+                                "function": {
+                                    "name": "echo",
+                                    "arguments": '{"value":"same"}',
+                                },
+                            }],
+                        }
+                    }]
+                }
+            return {"choices": [{"message": {"content": "Stopped."}}]}
+
+    def echo(value: str) -> str:
+        return value
+
+    skills = SkillRegistry()
+    skills.register(echo)
+    gateway = FakeGateway()
+
+    answer = asyncio.run(AgentEngine(gateway, skills=skills).run("Repeat carefully."))
+
+    assert answer == "Stopped."
+
+
+def test_engine_stops_repeated_identical_tool_calls() -> None:
+    class FakeGateway:
+        def __init__(self) -> None:
+            self.requests = 0
+
+        async def complete(self, messages, tools=None):
+            del messages, tools
+            self.requests += 1
+            if self.requests <= 4:
+                return {
+                    "choices": [{
+                        "message": {
+                            "content": None,
+                            "tool_calls": [{
+                                "id": str(self.requests),
+                                "type": "function",
+                                "function": {
+                                    "name": "echo",
+                                    "arguments": '{"value":"same"}',
+                                },
+                            }],
+                        }
+                    }]
+                }
+            return {"choices": [{"message": {"content": "Stopped."}}]}
+
+    def echo(value: str) -> str:
+        return value
+
+    skills = SkillRegistry()
+    skills.register(echo)
+    gateway = FakeGateway()
+
+    answer = asyncio.run(AgentEngine(gateway, skills=skills).run("Repeat carefully."))
+
+    assert answer == "Stopped."
 
 
 def test_engine_runs_web_tool_then_returns_final_answer(
@@ -611,8 +708,11 @@ def test_models_command_displays_live_provider_models(
 
 
 def test_interactive_debug_toggle_installs_and_removes_gateway_callback(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("AFSHA_MEMORY_DIR", str(tmp_path / "memory"))
+
     class FakeGateway:
         provider = "github"
         model = None
@@ -644,6 +744,7 @@ def test_interactive_passes_and_caps_conversation_history(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AFSHA_MEMORY_DIR", str(tmp_path / "memory"))
 
     class FakeGateway:
         provider = "github"
@@ -686,6 +787,137 @@ def test_interactive_passes_and_caps_conversation_history(
             {"role": "assistant", "content": f"response to request-{index}"},
         )
     ]
+
+
+def test_interactive_restores_archived_history_in_a_new_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AFSHA_MEMORY_DIR", str(tmp_path / "shared-memory"))
+
+    class FakeGateway:
+        provider = "github"
+        model = None
+
+        def set_debug_callback(self, _callback) -> None:
+            return None
+
+        def select_model(self, _prompt: str) -> str:
+            return "test-model"
+
+    class FakeAgent:
+        def __init__(self) -> None:
+            self.gateway = FakeGateway()
+            self.skills = SkillRegistry()
+            self.histories: list[list[dict[str, str]]] = []
+
+        async def run(self, _prompt: str, history=None, **_kwargs) -> str:
+            self.histories.append(list(history or []))
+            return "Chrome was opened."
+
+    output = Console(record=True, width=120, color_system=None)
+    monkeypatch.setattr(cli, "console", output)
+    first_agent = FakeAgent()
+    prompts = iter(["Open Chrome", "exit"])
+    monkeypatch.setattr(cli.Prompt, "ask", lambda *args, **kwargs: next(prompts))
+    asyncio.run(cli._interactive(first_agent))
+
+    second_agent = FakeAgent()
+    prompts = iter(["It still didn't open", "exit"])
+    asyncio.run(cli._interactive(second_agent))
+
+    assert second_agent.histories == [[
+        {"role": "user", "content": "Open Chrome"},
+        {"role": "assistant", "content": "Chrome was opened."},
+    ]]
+
+
+def test_interactive_forget_all_confirms_and_clears_archive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AFSHA_MEMORY_DIR", str(tmp_path / "memory"))
+    store = MemoryStore()
+    store.archive_exchange("Open Chrome", "Chrome was opened.")
+
+    class FakeGateway:
+        provider = "github"
+        model = None
+
+        def set_debug_callback(self, _callback) -> None:
+            return None
+
+        def select_model(self, _prompt: str) -> str:
+            return "test-model"
+
+    agent = SimpleNamespace(gateway=FakeGateway(), skills=SkillRegistry())
+    prompts = iter(["/forget all", "exit"])
+    confirmations: list[str] = []
+    output = Console(record=True, width=120, color_system=None)
+    monkeypatch.setattr(cli, "console", output)
+    monkeypatch.setattr(cli.Prompt, "ask", lambda *args, **kwargs: next(prompts))
+    monkeypatch.setattr(
+        cli.Confirm,
+        "ask",
+        lambda prompt, default=False: confirmations.append(prompt) or True,
+    )
+
+    asyncio.run(cli._interactive(agent))
+
+    assert confirmations == ["Delete all archived conversation history?"]
+    assert store.recent_conversation() == []
+    assert "Deleted 1 archived exchange(s)." in output.export_text()
+
+
+def test_interactive_automatically_swarms_complex_coding_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AFSHA_MEMORY_DIR", str(tmp_path / "memory"))
+
+    class FakeGateway:
+        provider = "github"
+        model = None
+
+        def set_debug_callback(self, _callback) -> None:
+            return None
+
+        def select_model(self, _prompt: str) -> str:
+            return "test-model"
+
+    class FakeAgent:
+        def __init__(self) -> None:
+            self.gateway = FakeGateway()
+            self.skills = SkillRegistry()
+            self.normal_calls = 0
+
+        async def run(self, _prompt: str, **_kwargs) -> str:
+            self.normal_calls += 1
+            return "single-agent"
+
+    swarm_calls: list[tuple[str, list[dict[str, str]]]] = []
+
+    class FakeSwarm:
+        def __init__(self, _gateway, _skills) -> None:
+            return None
+
+        async def run(self, task: str, history=None, **_kwargs) -> str:
+            swarm_calls.append((task, list(history or [])))
+            return "reviewed implementation"
+
+    agent = FakeAgent()
+    prompts = iter(["Implement a feature and add tests.", "exit"])
+    output = Console(record=True, width=120, color_system=None)
+    monkeypatch.setattr(cli, "console", output)
+    monkeypatch.setattr(cli.Prompt, "ask", lambda *args, **kwargs: next(prompts))
+    monkeypatch.setattr(cli, "AgentSwarm", FakeSwarm)
+
+    asyncio.run(cli._interactive(agent))
+
+    assert agent.normal_calls == 0
+    assert swarm_calls == [("Implement a feature and add tests.", [])]
+    assert "reviewed implementation" in output.export_text()
 
 
 def test_cli_tool_warning_is_clean_and_visible(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -32,12 +32,53 @@ def test_memory_persists_and_filters_records(tmp_path: Path) -> None:
     assert recalled[0]["category"] == "architecture"
 
 
+def test_conversation_archive_persists_redacts_searches_and_forgets(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path / "memory.sqlite3")
+    store.archive_exchange(
+        "Open Chrome with api_key=private-value",
+        "Chrome was opened.",
+    )
+    store.archive_exchange("Create the browser project folder.", "Folder created.")
+
+    reopened = MemoryStore(tmp_path / "memory.sqlite3")
+    recent = reopened.recent_conversation(limit=1)
+    matches = reopened.search_conversation_history("Chrome browser")
+
+    assert recent == [
+        {"role": "user", "content": "Create the browser project folder."},
+        {"role": "assistant", "content": "Folder created."},
+    ]
+    assert len(matches) == 2
+    assert matches[-1]["user_message"] == "Open Chrome with [REDACTED]"
+    assert "private-value" not in str(matches)
+    assert reopened.forget_conversation_history("Chrome") == 1
+    assert len(reopened.search_conversation_history()) == 1
+    assert reopened.forget_conversation_history() == 1
+    assert reopened.search_conversation_history() == []
+
+
+def test_conversation_archive_prunes_oldest_exchanges(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path / "memory.sqlite3")
+
+    for index in range(501):
+        store.archive_exchange(f"Request archive{index:04}", f"Response {index}")
+
+    assert store.search_conversation_history("archive0000") == []
+    assert len(store.search_conversation_history("archive0001")) == 1
+    assert len(store.search_conversation_history("archive0500")) == 1
+
+
 def test_phase_two_skills_are_discovered() -> None:
     load_skills()
 
     assert {
         "save_memory",
         "recall_memory",
+        "search_history",
         "web_search",
         "fetch_webpage",
         "git_status_diff",

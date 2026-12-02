@@ -3,13 +3,15 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 import server
+import skills.browser_agent as browser_agent
 from core.engine import AgentEngine
-from core.skill_registry import registry
+from core.skill_registry import SkillRegistry, registry
 from skills.browser_agent import (
     BrowserSession,
     _headless_setting,
@@ -22,26 +24,244 @@ def test_browser_skills_are_registered() -> None:
     assert {
         "browser_navigate",
         "browser_click",
+        "browser_submit_form",
         "browser_type",
+        "install_chromium",
         "browser_scroll",
         "browser_read_page",
     }.issubset(registry.names())
 
 
-def test_browser_defaults_to_headless_and_can_be_shown_locally(
+def test_browser_defaults_to_visible_locally_and_headless_in_cloud(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    for name in ("CI", "CODESPACES", "GITHUB_ACTIONS", "AFSHA_CLOUD"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("AFSHA_BROWSER_HEADLESS", raising=False)
+    assert _headless_setting() is False
+
+    monkeypatch.setenv("CODESPACES", "true")
     assert _headless_setting() is True
 
     monkeypatch.setenv("AFSHA_BROWSER_HEADLESS", "false")
     assert _headless_setting() is False
 
 
+def test_browser_visible_mode_requires_a_gui_without_headless_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+
+    with pytest.raises(RuntimeError, match="headless fallback is disabled"):
+        browser_agent._require_visible_desktop("linux")
+
+
+def test_browser_visible_launch_passes_headless_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch_options: list[dict[str, bool]] = []
+
+    class FakePage:
+        async def route_web_socket(self, *_args) -> None:
+            return None
+
+        async def route(self, *_args) -> None:
+            return None
+
+    class FakeContext:
+        async def new_page(self):
+            return FakePage()
+
+    class FakeBrowser:
+        async def new_context(self, **_kwargs):
+            return FakeContext()
+
+    class FakePlaywright:
+        class Chromium:
+            async def launch(self, **kwargs):
+                launch_options.append(kwargs)
+                return FakeBrowser()
+
+        def __init__(self) -> None:
+            self.chromium = self.Chromium()
+
+        async def start(self):
+            return self
+
+    monkeypatch.setattr(browser_agent, "_headless_setting", lambda: False)
+    monkeypatch.setattr(browser_agent, "_require_visible_desktop", lambda: None)
+    monkeypatch.setattr(
+        "playwright.async_api.async_playwright",
+        lambda: FakePlaywright(),
+    )
+
+    asyncio.run(BrowserSession()._ensure_page())
+
+    assert launch_options == [{"headless": False}]
+
+
 def test_browser_rejects_local_and_non_http_destinations() -> None:
     for url in ("http://127.0.0.1:8000", "file:///etc/passwd"):
         with pytest.raises(ValueError):
             asyncio.run(browser_navigate(url))
+
+
+def test_browser_form_submission_requires_confirmation() -> None:
+    session = BrowserSession()
+
+    with pytest.raises(PermissionError, match="explicit user approval"):
+        asyncio.run(session.submit_form("Register"))
+
+
+def test_browser_click_cannot_bypass_form_submission_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = BrowserSession()
+    clicked: list[bool] = []
+
+    class FakeLocator:
+        async def evaluate(self, _script: str) -> bool:
+            return True
+
+        async def click(self, **_kwargs) -> None:
+            clicked.append(True)
+
+    async def find_locator(*_args, **_kwargs):
+        return FakeLocator()
+
+    async def record(_action, _details, operation):
+        return await operation(object())
+
+    monkeypatch.setattr(browser_agent, "_find_locator", find_locator)
+    monkeypatch.setattr(session, "_record", record)
+
+    with pytest.raises(PermissionError, match="explicit user approval"):
+        asyncio.run(session.click("Register"))
+    assert clicked == []
+
+
+def test_sensitive_browser_click_requires_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = BrowserSession()
+
+    class FakeLocator:
+        async def evaluate(self, _script: str) -> bool:
+            return False
+
+        async def click(self, **_kwargs) -> None:
+            pytest.fail("Sensitive browser action ran without approval")
+
+    async def ensure_page():
+        return SimpleNamespace()
+
+    async def find_locator(*_args, **_kwargs):
+        return FakeLocator()
+
+    monkeypatch.setattr(session, "_ensure_page", ensure_page)
+    monkeypatch.setattr(browser_agent, "_find_locator", find_locator)
+
+    with pytest.raises(PermissionError, match="explicit user approval"):
+        asyncio.run(session.click("Send"))
+
+
+def test_browser_enter_requires_confirmation() -> None:
+    session = BrowserSession()
+
+    with pytest.raises(PermissionError, match="explicit user approval"):
+        asyncio.run(session.type_text("Search", "hackathon", press_enter=True))
+
+
+def test_install_chromium_requires_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_run(*_args, **_kwargs):
+        pytest.fail("Playwright must not download Chromium without approval")
+
+    monkeypatch.setattr(browser_agent.subprocess, "run", unexpected_run)
+
+    with pytest.raises(PermissionError, match="explicit user approval"):
+        browser_agent.install_chromium()
+
+
+def test_install_chromium_uses_playwright_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        calls.append((command, kwargs))
+        return SimpleNamespace(returncode=0, stdout="Chromium ready", stderr="")
+
+    monkeypatch.setattr(browser_agent.subprocess, "run", fake_run)
+
+    assert browser_agent.install_chromium(confirmed=True) == "Chromium ready"
+    command, options = calls[0]
+    assert command == [
+        browser_agent.sys.executable,
+        "-m",
+        "playwright",
+        "install",
+        "chromium",
+    ]
+    assert options["timeout"] == browser_agent.BROWSER_INSTALL_TIMEOUT_SECONDS
+
+
+def test_engine_asks_before_submitting_browser_form() -> None:
+    executed: list[tuple[str, bool]] = []
+
+    async def browser_submit_form(
+        selector_or_text: str,
+        confirmed: bool = False,
+    ) -> str:
+        executed.append((selector_or_text, confirmed))
+        return "form submitted"
+
+    skills = SkillRegistry()
+    skills.register(browser_submit_form)
+
+    class FakeGateway:
+        async def complete(self, messages, tools=None):
+            del tools
+            if not any(message.get("role") == "tool" for message in messages):
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "submit-call",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "browser_submit_form",
+                                            "arguments": '{"selector_or_text":"Register"}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            return {"choices": [{"message": {"content": "Done."}}]}
+
+    cancelled_answer = asyncio.run(
+        AgentEngine(FakeGateway(), skills=skills).run(
+            "Register me.",
+            on_tool_approval=lambda _name, _arguments: False,
+        )
+    )
+    assert cancelled_answer == "Done."
+    assert executed == []
+
+    asyncio.run(
+        AgentEngine(FakeGateway(), skills=skills).run(
+            "Register me.",
+            on_tool_approval=lambda _name, _arguments: True,
+        )
+    )
+    assert executed == [("Register", True)]
 
 
 def test_browser_status_redacts_sensitive_url_query_values() -> None:

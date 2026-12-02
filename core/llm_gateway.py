@@ -66,8 +66,15 @@ PROVIDERS: dict[str, Provider] = {
     "ollama": Provider(
         "http://localhost:11434/v1",
         None,
-        "qwen2.5:3b",
-        "qwen2.5-coder:7b",
+        "qwen2.5:0.5b",
+        "qwen2.5:1.5b",
+        local=True,
+    ),
+    "custom": Provider(
+        "http://localhost:11434/v1",
+        "AFSHA_API_KEY",
+        "gpt-4o-mini",
+        "gpt-4o",
         local=True,
     ),
 }
@@ -150,6 +157,11 @@ class LLMGateway:
         self.base_url = (
             base_url
             or os.getenv("AFSHA_BASE_URL")
+            or (
+                user_config.get("custom_base_url")
+                if self.provider == "custom"
+                else None
+            )
             or provider_config.base_url
         )
         self._fallback_urls = (
@@ -289,7 +301,7 @@ class LLMGateway:
     async def resolve_model(self, prompt: str) -> str:
         """Prefer a model returned by the account's live catalog, else use defaults."""
         fallback_model = self.select_model(prompt)
-        if self.model or self.provider not in {"groq", "gemini", "openrouter"}:
+        if self.model or self.provider not in {"groq", "gemini", "openrouter", "custom"}:
             return fallback_model
         if self._available_models is None:
             try:
@@ -306,6 +318,8 @@ class LLMGateway:
         configured = self.select_model(prompt)
         if configured in available:
             return configured
+        if self.provider == "custom":
+            return sorted(available)[0]
         is_complex = (
             self.router.heavy_model != self.router.fast_model
             and configured == self.router.heavy_model

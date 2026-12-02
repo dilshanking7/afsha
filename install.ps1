@@ -26,6 +26,10 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to install Afsha through pipx."
 }
+& $pythonPath @pythonArguments -m pipx runpip afsha install --upgrade --force-reinstall --no-input $repository
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to refresh Afsha inside pipx."
+}
 
 $pipxVenvs = (& $pythonPath @pythonArguments -m pipx environment --value PIPX_LOCAL_VENVS).Trim()
 $pipxBin = (& $pythonPath @pythonArguments -m pipx environment --value PIPX_BIN_DIR).Trim()
@@ -36,6 +40,10 @@ if ($LASTEXITCODE -ne 0 -or -not $pipxVenvs -or -not $pipxBin) {
 $afshaPython = Join-Path $pipxVenvs "afsha\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $afshaPython)) {
     throw "Afsha's pipx environment was not found at $afshaPython."
+}
+& $afshaPython -m playwright install chromium
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install Playwright Chromium."
 }
 New-Item -ItemType Directory -Path $pipxBin -Force | Out-Null
 $blockedLauncher = Join-Path $pipxBin "afsha.exe"
@@ -48,6 +56,19 @@ $wrapper = "@echo off`r`n`"$afshaPython`" -m cli %*`r`n"
 [System.IO.File]::WriteAllText(
     $wrapperPath,
     $wrapper,
+    [System.Text.Encoding]::ASCII
+)
+
+$repairPath = Join-Path $pipxBin "afsha-repair.cmd"
+$repairWrapper = "@echo off`r`n" +
+    "echo Updating Afsha...`r`n" +
+    "`"$afshaPython`" -m pip install --upgrade --force-reinstall --no-input `"$repository`"`r`n" +
+    "if errorlevel 1 exit /b 1`r`n" +
+    "if exist `"$pipxBin\afsha.exe`" del /f /q `"$pipxBin\afsha.exe`"`r`n" +
+    "echo Afsha repair complete. Restart Afsha with afsha.cmd.`r`n"
+[System.IO.File]::WriteAllText(
+    $repairPath,
+    $repairWrapper,
     [System.Text.Encoding]::ASCII
 )
 

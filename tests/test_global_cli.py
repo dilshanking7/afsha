@@ -1,18 +1,26 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import stat
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import pytest
 from rich.console import Console
+from prompt_toolkit.document import Document
 from typer.testing import CliRunner
 
 import cli
 from core.llm_gateway import LLMGateway
 from core.skill_registry import SkillRegistry, registry
-from core.user_config import load_user_config, save_user_config, user_config_path
+from core.user_config import (
+    load_user_config,
+    save_user_config,
+    user_config_path,
+    validate_custom_base_url,
+)
 
 
 def test_user_config_saves_keys_with_owner_only_permissions(
@@ -30,6 +38,7 @@ def test_user_config_saves_keys_with_owner_only_permissions(
         "model": "openai/gpt-oss-20b",
         "api_keys": {"groq": "user-secret"},
         "voice": None,
+        "custom_base_url": None,
     }
     if os.name == "posix":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -58,6 +67,38 @@ def test_gateway_uses_saved_provider_model_and_api_key(
     assert gateway.provider == "groq"
     assert gateway.model == "openai/gpt-oss-20b"
     assert gateway.api_key == "saved-key"
+
+
+def test_custom_provider_endpoint_and_key_are_saved_and_loaded(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    endpoint = "https://inference.example/v1"
+
+    save_user_config(
+        "custom",
+        None,
+        {"custom": "custom-key"},
+        custom_base_url=endpoint,
+    )
+    gateway = LLMGateway(client=object())
+
+    assert gateway.provider == "custom"
+    assert gateway.base_url == endpoint
+    assert gateway.api_key == "custom-key"
+
+
+def test_custom_provider_url_requires_https_or_loopback() -> None:
+    assert validate_custom_base_url("http://localhost:11434/v1") == "http://localhost:11434/v1"
+    assert validate_custom_base_url("https://api.example/v1") == "https://api.example/v1"
+    for endpoint in (
+        "http://api.example/v1",
+        "https://user:pass@api.example/v1",
+        "https://api.example/v1?token=secret",
+    ):
+        with pytest.raises(ValueError):
+            validate_custom_base_url(endpoint)
 
 
 def test_agent_skills_use_the_launch_directory_as_workspace(
@@ -116,6 +157,97 @@ def test_cli_help_exposes_web_and_swarm_commands() -> None:
     assert "swarm" in result.output
 
 
+def test_update_command_is_exposed_by_cli() -> None:
+    result = CliRunner().invoke(cli.app, ["update", "--help"])
+
+    assert result.exit_code == 0
+    assert "--confirm" in result.output
+
+
+def test_windows_installer_never_keeps_or_advertises_blocked_launcher() -> None:
+    installer = (Path(__file__).resolve().parents[1] / "install.ps1").read_text(encoding="utf-8")
+
+    assert 'afsha.exe' in installer
+    assert 'afsha.cmd' in installer
+    assert 'afsha-repair.cmd' in installer
+    assert 'del /f /q' in installer
+    assert '--force-reinstall' in installer
+
+
+def test_slash_completer_lists_commands_and_registered_skills() -> None:
+    skills = SkillRegistry()
+
+    def browser_navigate() -> str:
+        """Open a public web page."""
+        return "opened"
+
+    skills.register(browser_navigate)
+    completer = cli.SlashCompleter(skills)
+
+    root_suggestions = {
+        completion.text
+        for completion in completer.get_completions(Document("/"), None)
+    }
+    skill_suggestions = {
+        completion.text
+        for completion in completer.get_completions(Document("/skill bro"), None)
+    }
+
+    assert "/model" in root_suggestions
+    assert "/brain" in root_suggestions
+    assert "/mood" in root_suggestions
+    assert "/update" in root_suggestions
+    assert "/skill browser_navigate" in root_suggestions
+    assert skill_suggestions == {"/skill browser_navigate"}
+
+
+def test_model_picker_lists_live_models_and_supports_auto(
+    monkeypatch,
+) -> None:
+    gateway = SimpleNamespace(
+        provider="groq",
+        model=None,
+        router=SimpleNamespace(
+            fast_model="fast-default",
+            heavy_model="heavy-default",
+        ),
+    )
+
+    async def list_models():
+        return ["model-b", "model-a"]
+
+    gateway.list_models = list_models
+    asked = {}
+
+    def choose(prompt, **kwargs):
+        asked["prompt"] = prompt
+        asked.update(kwargs)
+        return "model-a"
+
+    monkeypatch.setattr(cli.Prompt, "ask", choose)
+
+    selected = asyncio.run(cli._choose_model(gateway))
+
+    assert selected == "model-a"
+    assert asked["choices"] == ["auto", "model-a", "model-b"]
+    assert asked["default"] == "auto"
+
+
+def test_update_notice_points_to_update_command(monkeypatch, capsys) -> None:
+    async def available(_version: str) -> str:
+        return "main@abcdef012345"
+
+    output = Console(record=True, width=100, color_system=None)
+    monkeypatch.setattr(cli, "console", output)
+    monkeypatch.setattr(cli, "check_for_update", available)
+
+    asyncio.run(cli._announce_update_if_available())
+
+    rendered = capsys.readouterr().out
+    assert "main@abcdef012345" in rendered
+    assert "/update" in rendered
+
+
 def test_startup_dashboard_shows_session_tools_and_compacts_for_narrow_terminals(
     tmp_path: Path,
     monkeypatch,
@@ -153,7 +285,7 @@ def test_startup_dashboard_shows_session_tools_and_compacts_for_narrow_terminals
         output = rich_console.export_text()
 
         assert "###" in output
-        assert "Afsha Agent v0.2.0" in output
+        assert "Afsha Agent v0.3.0" in output
         assert "groq/openai/gpt-oss-20b" in output
         assert "abc12345" in output
         assert tmp_path.name in output
