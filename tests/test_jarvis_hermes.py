@@ -132,6 +132,30 @@ def test_windows_app_aliases_resolve_without_shell(
     assert desktop_control._windows_app_executable(alias) == f"C:/Apps/{executable}"
 
 
+def test_windows_app_launcher_invokes_executable_without_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launched: list[tuple[list[str], dict[str, object]]] = []
+    monkeypatch.setattr(
+        desktop_control,
+        "os",
+        SimpleNamespace(name="nt"),
+    )
+    monkeypatch.setattr(
+        desktop_control,
+        "_windows_app_executable",
+        lambda target: f"C:/Apps/{target}.exe",
+    )
+    monkeypatch.setattr(
+        desktop_control.subprocess,
+        "Popen",
+        lambda command, **kwargs: launched.append((command, kwargs)),
+    )
+
+    assert desktop_control.open_app_or_file("chrome") == "Opened: chrome"
+    assert launched == [(["C:/Apps/chrome.exe"], {"close_fds": True})]
+
+
 def test_cli_voice_controls_list_presets_and_toggle_output(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -334,6 +358,34 @@ def test_open_app_or_file_blocks_protected_existing_paths(
 
     with pytest.raises(PermissionError, match="protected"):
         desktop_control.open_app_or_file(str(protected_file))
+
+
+def test_open_app_or_file_opens_http_url_in_visible_browser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opened: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        desktop_control.webbrowser,
+        "open",
+        lambda url, new=0: opened.append((url, new)) or True,
+    )
+    url = "https://www.youtube.com/results?search_query=afsha+demo"
+
+    assert desktop_control.open_app_or_file(url) == "Opened URL in the default browser."
+    assert opened == [(url, 2)]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:password@example.com/",
+        "https://example.com:bad/",
+        "https://example.com/path with spaces",
+    ],
+)
+def test_open_app_or_file_rejects_malformed_or_credential_urls(url: str) -> None:
+    with pytest.raises(ValueError):
+        desktop_control.open_app_or_file(url)
 
 
 def test_agent_asks_before_executing_desktop_input(

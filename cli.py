@@ -72,7 +72,15 @@ _TOOL_CATEGORIES = (
     "swarm",
     "other",
 )
-_FILE_TOOLS = {"read_file", "write_file", "list_dir", "run_shell"}
+_FILE_TOOLS = {
+    "read_file",
+    "write_file",
+    "list_dir",
+    "create_folder",
+    "search_files",
+    "run_shell",
+}
+_MAX_CONVERSATION_TURNS = 12
 _DESKTOP_TOOLS = {
     "open_app_or_file",
     "list_open_windows",
@@ -356,6 +364,7 @@ async def _interactive(
     )
     last_prompt: str | None = None
     last_response: str | None = None
+    conversation_history: list[dict[str, str]] = []
     while True:
         try:
             if voice_mode:
@@ -612,11 +621,19 @@ async def _interactive(
                     console.print(f"[yellow]Could not save correction: {error}[/yellow]")
             response = await agent.run(
                 prompt,
+                history=conversation_history,
                 on_tool_call=_tool_progress,
                 on_tool_error=_tool_warning,
                 on_tool_approval=_tool_approval,
             )
             console.print(f"[bold magenta]Afsha[/bold magenta] {response}")
+            conversation_history.extend(
+                (
+                    {"role": "user", "content": prompt},
+                    {"role": "assistant", "content": response},
+                )
+            )
+            del conversation_history[:-2 * _MAX_CONVERSATION_TURNS]
             last_prompt = prompt
             last_response = response
             if voice_enabled:

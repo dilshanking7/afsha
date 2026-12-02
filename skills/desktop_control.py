@@ -7,8 +7,10 @@ import os
 import shutil
 import subprocess
 import sys
+import webbrowser
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from core.skill_registry import register_skill
 from skills.base_tools import _is_protected_path
@@ -146,6 +148,23 @@ def open_app_or_file(target: str) -> str:
     value = target.strip()
     if not value or len(value) > 2_048 or "\x00" in value:
         raise ValueError("Target must be a non-empty app name or path up to 2,048 characters.")
+    if value.casefold().startswith(("http://", "https://")):
+        parsed_url = urlsplit(value)
+        if (
+            parsed_url.scheme not in {"http", "https"}
+            or not parsed_url.hostname
+            or parsed_url.username is not None
+            or parsed_url.password is not None
+            or any(character.isspace() or ord(character) < 32 for character in value)
+        ):
+            raise ValueError("Only valid HTTP(S) URLs without embedded credentials can be opened.")
+        try:
+            parsed_url.port
+        except ValueError as error:
+            raise ValueError("The URL contains an invalid port.") from error
+        if not webbrowser.open(value, new=2):
+            raise RuntimeError("The URL could not be opened in the default browser.")
+        return "Opened URL in the default browser."
     path = Path(value).expanduser()
     if path.exists():
         resolved_path = path.resolve()

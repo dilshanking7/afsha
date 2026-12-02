@@ -639,6 +639,55 @@ def test_interactive_debug_toggle_installs_and_removes_gateway_callback(
     assert "/provider NAME" in output.export_text()
 
 
+def test_interactive_passes_and_caps_conversation_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    class FakeGateway:
+        provider = "github"
+        model = None
+
+        def set_debug_callback(self, _callback) -> None:
+            return None
+
+        def select_model(self, _prompt: str) -> str:
+            return "test-model"
+
+    class FakeAgent:
+        def __init__(self) -> None:
+            self.gateway = FakeGateway()
+            self.skills = SkillRegistry()
+            self.turns: list[tuple[str, list[dict[str, str]]]] = []
+
+        async def run(self, prompt: str, history=None, **_kwargs) -> str:
+            self.turns.append((prompt, list(history or [])))
+            return f"response to {prompt}"
+
+    agent = FakeAgent()
+    prompts = iter([*(f"request-{index}" for index in range(14)), "exit"])
+    output = Console(record=True, width=120, color_system=None)
+    monkeypatch.setattr(cli, "console", output)
+    monkeypatch.setattr(cli.Prompt, "ask", lambda *args, **kwargs: next(prompts))
+
+    asyncio.run(cli._interactive(agent))
+
+    assert len(agent.turns) == 14
+    assert agent.turns[1][1] == [
+        {"role": "user", "content": "request-0"},
+        {"role": "assistant", "content": "response to request-0"},
+    ]
+    assert agent.turns[-1][1] == [
+        message
+        for index in range(1, 13)
+        for message in (
+            {"role": "user", "content": f"request-{index}"},
+            {"role": "assistant", "content": f"response to request-{index}"},
+        )
+    ]
+
+
 def test_cli_tool_warning_is_clean_and_visible(monkeypatch: pytest.MonkeyPatch) -> None:
     output: list[str] = []
 
@@ -745,6 +794,65 @@ def test_create_folder_rejects_protected_paths(
         create_folder(str(home / ".afsha" / "config.json"))
 
 
+def test_engine_runs_local_folder_and_file_workflow_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    skills = SkillRegistry()
+    for function in (create_folder, write_file, search_files, list_dir, read_file):
+        skills.register(function)
+    planned_calls = [
+        ("create_folder", {"path": "reports"}),
+        (
+            "write_file",
+            {"path": "reports/summary.txt", "content": "The project status is ready."},
+        ),
+        ("search_files", {"query": "status is ready", "path": "reports"}),
+        ("list_dir", {"path": "reports"}),
+        ("read_file", {"path": "reports/summary.txt"}),
+    ]
+
+    class FakeGateway:
+        def __init__(self) -> None:
+            self.call_index = 0
+
+        async def complete(self, messages, tools=None):
+            if self.call_index == len(planned_calls):
+                return {"choices": [{"message": {"role": "assistant", "content": "Done."}}]}
+            name, arguments = planned_calls[self.call_index]
+            self.call_index += 1
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": f"call-{self.call_index}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": name,
+                                        "arguments": json.dumps(arguments),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+
+    result = asyncio.run(AgentEngine(FakeGateway(), skills=skills).run("Prepare the report."))
+
+    assert result == "Done."
+    assert (workspace / "reports" / "summary.txt").read_text(encoding="utf-8") == (
+        "The project status is ready."
+    )
+
+
 def test_file_tools_search_names_and_empty_list_dir_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -837,6 +945,10 @@ def test_language_mirroring_is_in_engine_and_each_swarm_role() -> None:
     assert "When the user specifies a folder to create, an app to open, or a drive to inspect" in (
         DEFAULT_SYSTEM_PROMPT
     )
+    assert "reply strictly in clean, natural Roman Hinglish" in DEFAULT_SYSTEM_PROMPT
+    assert "never use Devanagari unless the user uses Devanagari" in DEFAULT_SYSTEM_PROMPT
+    assert "open_app_or_file with its HTTP(S) URL" in DEFAULT_SYSTEM_PROMPT
+    assert "Do not use headless browser_navigate for visible" in DEFAULT_SYSTEM_PROMPT
     assert all(instruction in prompt for prompt in ROLE_PROMPTS.values())
     assert "only when the user directly requests" in DEFAULT_SYSTEM_PROMPT
     assert all(
