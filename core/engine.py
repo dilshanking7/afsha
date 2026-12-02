@@ -343,7 +343,11 @@ class AgentEngine:
                                         str(arguments.get("selector_or_text", ""))
                                     )
                                 )
-                                or name in {"install_python_package", "install_chromium"}
+                                or name in {
+                                    "install_python_package",
+                                    "install_chromium",
+                                    "github_create_repo",
+                                }
                                 or (
                                     name == "browser_type"
                                     and arguments.get("press_enter") is True
@@ -367,7 +371,11 @@ class AgentEngine:
                                     else (
                                         "Browser action cancelled by the user."
                                         if name.startswith("browser_")
-                                        else "Installation cancelled by the user."
+                                        else (
+                            "Repository creation cancelled by the user."
+                            if name == "github_create_repo"
+                            else "Installation cancelled by the user."
+                        )
                                     )
                                 )
                             else:

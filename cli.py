@@ -1062,6 +1062,10 @@ def _tool_approval(name: str, arguments: dict[str, object]) -> bool:
     elif name == "browser_click" and _looks_sensitive_browser_action_for_cli(arguments):
         target = str(arguments.get("selector_or_text", "the selected page action"))
         prompt = f"Approve sensitive browser action {target!r}? It may send, pay, book, or confirm."
+    elif name == "github_create_repo":
+        name = str(arguments.get("name", "the requested repository"))
+        visibility = "private" if arguments.get("private") is True else "public"
+        prompt = f"Approve creating GitHub repository dilshanking7/{name} as {visibility}?"
     elif name == "browser_submit_form":
         target = str(arguments.get("selector_or_text", "the selected form"))
         prompt = f"Approve submitting the browser form using {target!r}?"
