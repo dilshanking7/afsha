@@ -138,12 +138,49 @@ def list_dir(path: str = ".") -> list[str]:
     """List names in the workspace or an explicitly requested directory.
 
     Args:
-        path: Workspace-relative or explicit absolute directory path.
+        path: Workspace-relative or explicit absolute directory path; empty uses the workspace.
     """
+    if path == "":
+        path = "."
     target = _workspace_path(path)
     if not target.is_dir():
         raise NotADirectoryError(f"Not a directory: {path}")
     return sorted(entry.name + ("/" if entry.is_dir() else "") for entry in target.iterdir())
+
+
+@register_skill
+def search_files(query: str, path: str = ".") -> list[str]:
+    """Find files whose names contain a query, recursively under a directory.
+
+    Args:
+        query: Case-insensitive text to find in file names.
+        path: Workspace-relative or explicit absolute directory to search.
+    """
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("Query must be a non-empty string.")
+    target = _workspace_path(path)
+    if not target.is_dir():
+        raise NotADirectoryError(f"Not a directory: {path}")
+
+    search_term = query.casefold()
+    matches: list[str] = []
+    for current, directories, filenames in os.walk(target, followlinks=False):
+        current_path = Path(current)
+        directories[:] = [
+            name
+            for name in directories
+            if not (current_path / name).is_symlink()
+            and not _is_protected_path((current_path / name).resolve())
+        ]
+        for filename in filenames:
+            candidate = current_path / filename
+            if (
+                search_term in filename.casefold()
+                and not candidate.is_symlink()
+                and not _is_protected_path(candidate.resolve())
+            ):
+                matches.append(candidate.relative_to(target).as_posix())
+    return sorted(matches)
 
 
 @register_skill

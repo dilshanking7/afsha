@@ -133,8 +133,6 @@ class SkillRegistry:
             if parameter.default is inspect.Parameter.empty:
                 required.append(parameter_name)
 
-        if skill_name in self._skills:
-            raise ValueError(f"A skill named {skill_name!r} is already registered.")
         self._skills[skill_name] = Skill(
             name=skill_name,
             description=description or skill_name.replace("_", " "),

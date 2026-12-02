@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import os
 from pathlib import Path
@@ -15,13 +16,15 @@ from typer.testing import CliRunner
 import cli
 from core.engine import AgentEngine, DEFAULT_SYSTEM_PROMPT
 from core.llm_gateway import GatewayError, LLMGateway, ModelRouter
-from core.skill_registry import SkillRegistry
+from core.skill_registry import SkillRegistry, registry
 from core.swarm import ROLE_PROMPTS
+import skills.base_tools as base_tools
 from skills.base_tools import (
     _is_protected_windows_path,
     list_dir,
     read_file,
     run_shell,
+    search_files,
     write_file,
 )
 
@@ -690,6 +693,13 @@ def test_skill_loader_resolves_postponed_annotations(tmp_path: Path) -> None:
     }
 
 
+def test_reloading_skill_module_does_not_duplicate_registration() -> None:
+    importlib.reload(base_tools)
+
+    assert registry.get("read_file").function is base_tools.read_file
+    assert registry.get("search_files").function is base_tools.search_files
+
+
 def test_file_tools_allow_explicit_absolute_paths(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -705,6 +715,21 @@ def test_file_tools_allow_explicit_absolute_paths(
 
     assert read_file(str(target)) == "outside the workspace"
     assert list_dir(str(requested_folder)) == ["note.txt"]
+
+
+def test_file_tools_search_names_and_empty_list_dir_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    nested = workspace / "nested"
+    nested.mkdir(parents=True)
+    (workspace / "notes.txt").write_text("notes", encoding="utf-8")
+    (nested / "meeting-notes.md").write_text("meeting", encoding="utf-8")
+    monkeypatch.chdir(workspace)
+
+    assert list_dir("") == list_dir(".")
+    assert search_files("NOTES") == ["nested/meeting-notes.md", "notes.txt"]
 
 
 def test_file_tools_keep_relative_paths_inside_workspace(
