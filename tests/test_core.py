@@ -21,6 +21,7 @@ from core.swarm import ROLE_PROMPTS
 import skills.base_tools as base_tools
 from skills.base_tools import (
     _is_protected_windows_path,
+    create_folder,
     list_dir,
     read_file,
     run_shell,
@@ -717,6 +718,33 @@ def test_file_tools_allow_explicit_absolute_paths(
     assert list_dir(str(requested_folder)) == ["note.txt"]
 
 
+def test_create_folder_supports_explicit_absolute_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    requested_folder = tmp_path / "another-drive" / "projects" / "demo"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+
+    result = create_folder(str(requested_folder))
+
+    assert requested_folder.is_dir()
+    assert str(requested_folder) in result
+    assert create_folder(str(requested_folder)) == result
+
+
+def test_create_folder_rejects_protected_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+
+    with pytest.raises(PermissionError, match="protected"):
+        create_folder(str(home / ".afsha" / "config.json"))
+
+
 def test_file_tools_search_names_and_empty_list_dir_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -803,6 +831,12 @@ def test_language_mirroring_is_in_engine_and_each_swarm_role() -> None:
     )
 
     assert instruction in DEFAULT_SYSTEM_PROMPT
+    assert "Use only filesystem drives and desktop capabilities available through this runtime" in (
+        DEFAULT_SYSTEM_PROMPT
+    )
+    assert "When the user specifies a folder to create, an app to open, or a drive to inspect" in (
+        DEFAULT_SYSTEM_PROMPT
+    )
     assert all(instruction in prompt for prompt in ROLE_PROMPTS.values())
     assert "only when the user directly requests" in DEFAULT_SYSTEM_PROMPT
     assert all(

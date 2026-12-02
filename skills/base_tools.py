@@ -134,6 +134,18 @@ def write_file(path: str, content: str) -> str:
 
 
 @register_skill
+def create_folder(path: str) -> str:
+    """Create a folder in the workspace or at an explicitly requested absolute path.
+
+    Args:
+        path: Workspace-relative or explicit absolute path of the folder to create.
+    """
+    target = _workspace_path(path)
+    target.mkdir(parents=True, exist_ok=True)
+    return f"Folder ready: {target}"
+
+
+@register_skill
 def list_dir(path: str = ".") -> list[str]:
     """List names in the workspace or an explicitly requested directory.
 
