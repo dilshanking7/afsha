@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import importlib
 import json
 import os
@@ -50,6 +51,10 @@ VOICE_PRESETS: dict[str, dict[str, str]] = {
 DEFAULT_VOICE = "jarvis-british-male"
 _MAX_SPEECH_CHARS = 4_000
 _SAMPLE_TEXT = "Hello, this is Afsha. Your selected voice is ready."
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
 
 
 class VoiceUnavailableError(RuntimeError):
@@ -189,10 +194,9 @@ class VoiceEngine:
     async def _speak_edge(text: str, voice: str) -> None:
         try:
             edge_tts = importlib.import_module("edge_tts")
-            pygame = importlib.import_module("pygame")
         except ImportError as error:
             raise VoiceUnavailableError(
-                "Edge TTS audio dependencies are not installed."
+                "Edge TTS is not installed. Install Afsha with the [voice] extra."
             ) from error
         temporary = tempfile.NamedTemporaryFile(suffix=".mp3", delete=False)
         audio_path = Path(temporary.name)
@@ -201,18 +205,71 @@ class VoiceEngine:
             await edge_tts.Communicate(text, voice).save(str(audio_path))
 
             def play() -> None:
-                pygame.mixer.init()
                 try:
+                    pygame = importlib.import_module("pygame")
+                except ImportError as error:
+                    if _is_windows():
+                        VoiceEngine._play_windows_mp3(audio_path)
+                        return
+                    raise VoiceUnavailableError(
+                        "MP3 playback requires pygame outside Windows."
+                    ) from error
+                initialized = False
+                try:
+                    pygame.mixer.init()
+                    initialized = True
                     pygame.mixer.music.load(str(audio_path))
                     pygame.mixer.music.play()
                     while pygame.mixer.music.get_busy():
                         time.sleep(0.1)
+                except Exception as pygame_error:
+                    if not _is_windows():
+                        raise
+                    try:
+                        VoiceEngine._play_windows_mp3(audio_path)
+                    except Exception as windows_error:
+                        raise VoiceUnavailableError(
+                            "pygame playback failed "
+                            f"({type(pygame_error).__name__}: {pygame_error}); "
+                            "Windows MP3 playback failed "
+                            f"({type(windows_error).__name__}: {windows_error})."
+                        ) from windows_error
                 finally:
-                    pygame.mixer.quit()
+                    if initialized:
+                        pygame.mixer.quit()
 
             await asyncio.to_thread(play)
         finally:
             audio_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _play_windows_mp3(audio_path: Path) -> None:
+        """Play an MP3 through Windows Media Control Interface without extra packages."""
+        if not _is_windows():
+            raise RuntimeError("Native MP3 playback is available only on Windows.")
+        winmm = ctypes.WinDLL("winmm")
+        send_command = winmm.mciSendStringW
+        send_command.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+        ]
+        send_command.restype = ctypes.c_uint
+
+        def execute(command: str) -> None:
+            error_code = send_command(command, None, 0, None)
+            if error_code:
+                raise VoiceUnavailableError(
+                    f"Windows MP3 playback failed with MCI error {error_code}."
+                )
+
+        alias = "afsha_voice"
+        execute(f'open "{audio_path.resolve()}" type mpegvideo alias {alias}')
+        try:
+            execute(f"play {alias} wait")
+        finally:
+            execute(f"close {alias}")
 
     @staticmethod
     def _speak_offline(text: str, language: str) -> None:

@@ -50,6 +50,44 @@ _SAFE_SHORTCUTS: dict[str, tuple[str, ...]] = {
     "volume_down": ("volumedown",),
     "volume_mute": ("volumemute",),
 }
+_WINDOWS_APP_ALIASES = {
+    "chrome": "chrome.exe",
+    "google chrome": "chrome.exe",
+    "edge": "msedge.exe",
+    "msedge": "msedge.exe",
+    "brave": "brave.exe",
+    "code": "Code.exe",
+    "vscode": "Code.exe",
+    "notepad": "notepad.exe",
+    "calc": "calc.exe",
+    "explorer": "explorer.exe",
+    "terminal": "wt.exe",
+}
+_WINDOWS_APP_INSTALLS: dict[str, tuple[tuple[str, str], ...]] = {
+    "chrome.exe": (
+        ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
+        ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
+        ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
+    ),
+    "msedge.exe": (
+        ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
+        ("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
+        ("LOCALAPPDATA", r"Microsoft\Edge\Application\msedge.exe"),
+    ),
+    "brave.exe": (
+        ("ProgramFiles", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ("ProgramFiles(x86)", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ("LOCALAPPDATA", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+    ),
+    "Code.exe": (
+        ("ProgramFiles", r"Microsoft VS Code\Code.exe"),
+        ("LOCALAPPDATA", r"Programs\Microsoft VS Code\Code.exe"),
+    ),
+    "notepad.exe": (("SystemRoot", r"System32\notepad.exe"),),
+    "calc.exe": (("SystemRoot", r"System32\calc.exe"),),
+    "explorer.exe": (("SystemRoot", "explorer.exe"),),
+    "wt.exe": (("LOCALAPPDATA", r"Microsoft\WindowsApps\wt.exe"),),
+}
 _APPLE_SCRIPT_WINDOWS = """
 on run argv
     set targetQuery to item 1 of argv
@@ -125,7 +163,7 @@ def open_app_or_file(target: str) -> str:
                 raise RuntimeError("xdg-open is required to open files on Linux.")
             subprocess.Popen([opener, str(resolved_path)], close_fds=True)
     elif os.name == "nt":
-        subprocess.Popen([value], close_fds=True)
+        subprocess.Popen([_windows_app_executable(value)], close_fds=True)
     elif sys.platform == "darwin":
         subprocess.Popen(["open", "-a", value], close_fds=True)
     else:
@@ -134,6 +172,23 @@ def open_app_or_file(target: str) -> str:
             raise FileNotFoundError(f"Application was not found on PATH: {value}")
         subprocess.Popen([executable], close_fds=True)
     return f"Opened: {value}"
+
+
+def _windows_app_executable(target: str) -> str:
+    """Resolve a known Windows app alias without invoking a command shell."""
+    executable = _WINDOWS_APP_ALIASES.get(target.casefold())
+    if executable is None:
+        return target
+    located = shutil.which(executable)
+    if located:
+        return located
+    for environment_name, relative_path in _WINDOWS_APP_INSTALLS.get(executable, ()):
+        base_path = os.environ.get(environment_name)
+        if base_path:
+            candidate = Path(base_path) / relative_path
+            if candidate.is_file():
+                return str(candidate)
+    raise FileNotFoundError(f"Windows application was not found: {target}")
 
 
 @register_skill

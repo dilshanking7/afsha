@@ -62,6 +62,76 @@ def test_voice_microphone_dependency_failure_is_clear(
         voice_module.VoiceEngine._record_wav(5)
 
 
+def test_edge_tts_uses_native_windows_playback_when_pygame_is_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    played: list[Path] = []
+
+    class FakeCommunicate:
+        async def save(self, path: str) -> None:
+            Path(path).write_bytes(b"mp3 data")
+
+    class FakeEdgeTts:
+        @staticmethod
+        def Communicate(_text: str, _voice: str) -> FakeCommunicate:
+            return FakeCommunicate()
+
+    original_import = voice_module.importlib.import_module
+
+    def fake_import(name: str):
+        if name == "edge_tts":
+            return FakeEdgeTts
+        if name == "pygame":
+            raise ImportError("pygame unavailable")
+        return original_import(name)
+
+    monkeypatch.setattr(voice_module.importlib, "import_module", fake_import)
+    monkeypatch.setattr(voice_module, "_is_windows", lambda: True)
+    monkeypatch.setattr(
+        voice_module.VoiceEngine,
+        "_play_windows_mp3",
+        staticmethod(lambda path: played.append(path)),
+    )
+    monkeypatch.setattr(voice_module.tempfile, "tempdir", str(tmp_path))
+
+    asyncio.run(voice_module.VoiceEngine._speak_edge("Hello", "en-GB-RyanNeural"))
+
+    assert len(played) == 1
+    assert played[0].suffix == ".mp3"
+    assert not played[0].exists()
+
+
+@pytest.mark.parametrize(
+    ("alias", "executable"),
+    [
+        ("chrome", "chrome.exe"),
+        ("Google Chrome", "chrome.exe"),
+        ("edge", "msedge.exe"),
+        ("msedge", "msedge.exe"),
+        ("brave", "brave.exe"),
+        ("code", "Code.exe"),
+        ("vscode", "Code.exe"),
+        ("notepad", "notepad.exe"),
+        ("calc", "calc.exe"),
+        ("explorer", "explorer.exe"),
+        ("terminal", "wt.exe"),
+    ],
+)
+def test_windows_app_aliases_resolve_without_shell(
+    alias: str,
+    executable: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        desktop_control.shutil,
+        "which",
+        lambda candidate: f"C:/Apps/{candidate}" if candidate == executable else None,
+    )
+
+    assert desktop_control._windows_app_executable(alias) == f"C:/Apps/{executable}"
+
+
 def test_cli_voice_controls_list_presets_and_toggle_output(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
